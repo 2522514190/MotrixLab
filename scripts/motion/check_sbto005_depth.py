@@ -1,4 +1,4 @@
-# Copyright Motphys Technology Co., Ltd. 2026
+# Copyright Motphys Technology Co., Ltd. 2025, 2026
 # SPDX-License-Identifier: Apache-2.0
 
 """Verify and benchmark the SBTO005 student camera with a frozen teacher."""

@@ -22,6 +22,7 @@ from motrix_rl_builtin.fastsac.async_impl.transport import (
     fastsac_transition_schema,
 )
 from motrix_rl_builtin.fastsac.async_impl.worker import actor_param_numel, run_collector_process
+from motrix_rl_builtin.fastsac.config import FastSacAgentCfg
 from motrix_rl_builtin.fastsac.wrap import FastSacEnvWrap, FastSacStepResult
 
 from motrix_env_core.array.env import ArrayEnvState, EnvObs
@@ -167,7 +168,7 @@ class _AsyncTestEnv(_AsyncEnv, DirectEnv):
 
 def _async_cfg():
     return SimpleNamespace(
-        agent=SimpleNamespace(
+        agent=FastSacAgentCfg(
             actor_hidden_dim=16,
             log_std_max=2.0,
             log_std_min=-5.0,

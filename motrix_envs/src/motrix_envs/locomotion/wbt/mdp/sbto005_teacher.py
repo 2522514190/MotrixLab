@@ -33,7 +33,7 @@ def reset_box(
     ctx: ManagerContext,
     env_ids: torch.Tensor,
     writes: Map[torch.Tensor],
-    initial_xy_noise: float,
+    initial_xy_noise: float | torch.Tensor,
     initial_yaw_noise: float,
 ) -> None:
     motion = ctx.commands["motion"]
@@ -41,7 +41,7 @@ def reset_box(
     extensions = motion.clip.extensions
     position = writes["position"][:, 0]
     position.copy_(extensions["object_pos_w"].data[frames])
-    if initial_xy_noise:
+    if isinstance(initial_xy_noise, torch.Tensor) or initial_xy_noise:
         offset = (2 * ctx.rand.uniform((env_ids.numel(), 2), device=env_ids.device) - 1) * initial_xy_noise
         # Later reference starts must retain the box pose paired with the robot.
         position[:, :2] += offset * (frames == 0)[:, None]
@@ -58,7 +58,7 @@ def reset_box(
 @configclass(kw_only=True)
 class BoxResetCfg(ResetTermCfg):
     body: str
-    initial_xy_noise: float = 0.0
+    initial_xy_noise: float | torch.Tensor = 0.0
     initial_yaw_noise: float = 0.0
 
     def __call__(self, ctx: BuildContext) -> ResetTerm:

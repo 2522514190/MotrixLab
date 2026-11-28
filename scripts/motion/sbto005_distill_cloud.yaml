@@ -1,6 +1,8 @@
 name: yudong_box005_depth_distill_2048_dual
 description: SBTO005 depth Student, BC and DAgger from the frozen 410k FastSAC Teacher
 environment: volcano-yudong-box-teacher-dual
+tenant: locomotion
+results: s3
 git:
   remote: https://github.com/2522514190/MotrixLab.git
   token: ${GITHUB_TOKEN:-}

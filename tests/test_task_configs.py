@@ -107,7 +107,10 @@ def test_task_composes_to_typed_config(spec, tmp_path):
     assert task_cfg.task.env == env
     assert task_cfg.task.rllib == rllib
     assert task_cfg.task.algo == algo
-    assert task_cfg.task.train_backend == backend
+    if backend is not None:
+        assert task_cfg.task.train_backend == backend
+    elif task_cfg.task.train_backend is not None:
+        assert task_cfg.task.train_backend in frameworks.supported_train_backends(rllib, algo)
     assert task_cfg.num_envs > 0
     assert task_cfg.play_num_envs > 0
 

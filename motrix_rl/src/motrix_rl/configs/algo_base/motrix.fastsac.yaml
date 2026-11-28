@@ -24,6 +24,10 @@ agent:
   max_grad_norm: 0.0
   # Hidden width used by the actor network.
   actor_hidden_dim: 512
+  # 策略网络类型，支持通用 MLP 与 SBTO005 深度 Student。
+  actor_type: mlp
+  # 新建训练时使用的蒸馏权重路径。
+  actor_init: ""
   # Hidden width used by each critic network.
   critic_hidden_dim: 768
   # Number of distributional Q networks in the critic ensemble.

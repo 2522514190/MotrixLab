@@ -243,7 +243,7 @@ class _SyncAgent:
     """The agent primitives the sync loop orchestrates."""
 
     def __init__(self, num_envs: int, learning_starts: int) -> None:
-        self.cfg = SimpleNamespace(learning_starts=learning_starts, num_updates=1)
+        self.cfg = SimpleNamespace(learning_starts=learning_starts, num_updates=1, actor_type="mlp")
         self.device = torch.device("cpu")
         self.num_envs = num_envs
         self.act_dim = 1

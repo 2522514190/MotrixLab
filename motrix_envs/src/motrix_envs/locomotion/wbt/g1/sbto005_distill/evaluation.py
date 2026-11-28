@@ -8,7 +8,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.tensorboard import SummaryWriter
 
 from motrix_env_core.math.quaternion import rotate_inverse
 from motrix_envs.locomotion.wbt.g1.common import G1_TRACKED_BODY_NAMES
@@ -63,12 +62,37 @@ def score(position, speed, reference, complete):
 
 
 @torch.no_grad()
-def evaluate_batch(count, seed, device, teacher_path, student_path, box_xy, box_yaw, blind, *, noise_strength=None):
-    visible_box = noise_strength is not None
-    env = make_env(count, seed, evaluation=True, box_xy=box_xy, box_yaw=box_yaw, visible_box=visible_box)
+def evaluate_batch(
+    count,
+    seed,
+    device,
+    teacher_path,
+    student_path,
+    box_xy,
+    box_yaw,
+    blind,
+    *,
+    noise_strength=None,
+    unfiltered=False,
+    symmetric_box=False,
+    box_xy_bounds=None,
+    box_friction_ranges=None,
+):
+    visible_box = noise_strength is not None and not (unfiltered or symmetric_box)
+    env = make_env(
+        count,
+        seed,
+        evaluation=True,
+        box_xy=box_xy,
+        box_yaw=box_yaw,
+        visible_box=visible_box,
+        unfiltered_box=unfiltered and bool(box_xy) and not symmetric_box,
+        box_xy_bounds=box_xy_bounds,
+        box_friction_ranges=box_friction_ranges,
+    )
     sim = env.sim_data
     state = env.init_state()
-    noise = DepthNoise(count, device, seed + 89471) if visible_box else None
+    noise = DepthNoise(count, device, seed + 89471) if noise_strength is not None else None
     all_rows = torch.arange(count)
     empty_rows = all_rows[:0]
     columns = student_terms(env)
@@ -77,6 +101,11 @@ def evaluate_batch(count, seed, device, teacher_path, student_path, box_xy, box_
     else:
         model = make_student(env).to(device).eval()
         model.load_state_dict(torch.load(student_path, map_location=device, weights_only=True)["student"])
+    track_visibility = student_path is not None and (visible_box or box_xy_bounds is not None)
+    if track_visibility:
+        # A completed lane can reset during the batch. Keep the original visibility.
+        clean_pixels = env.box_pixel_mask.flatten(1).sum(dim=1).tolist()
+        first_draw = env.box_first_draw.tolist()
     torch.manual_seed(seed + 1)
     initial = torch.cat([sim["object_pos"], sim["object_quat"]], dim=-1).tolist()
     motion = env.command_terms["motion"].clip
@@ -98,11 +127,22 @@ def evaluate_batch(count, seed, device, teacher_path, student_path, box_xy, box_
             action = teacher.act(obs.to(device), deterministic=True)
         else:
             if noise is not None:
+                fresh = all_rows if frame == 0 else empty_rows
                 depth = noise.frame(
-                    sim[DEPTH], all_rows if frame == 0 else empty_rows, env.box_pixel_mask, noise_strength
+                    sim[DEPTH],
+                    fresh,
+                    env.box_pixel_mask if visible_box else None,
+                    noise_strength,
+                    protect=fresh if visible_box else empty_rows,
                 )
             else:
                 depth = student_depth(sim[DEPTH])
+            if frame == 0 and track_visibility:
+                if visible_box:
+                    delivered_pixels = noise.first_box_pixels.tolist()
+                else:
+                    mask = env.box_pixel_mask.to(depth.device)
+                    delivered_pixels = ((depth < 1) & mask).flatten(1).sum(dim=1).tolist()
             if blind:
                 depth.fill_(1)
             action = model(obs.index_select(1, columns).to(device), depth.to(device, dtype=torch.float32))
@@ -124,10 +164,6 @@ def evaluate_batch(count, seed, device, teacher_path, student_path, box_xy, box_
             break
 
     positions, speed, error = (torch.stack(trace).numpy() for trace in (pos, speeds, body_sq))
-    if noise is not None:
-        clean_pixels = env.box_pixel_mask.flatten(1).sum(dim=1).tolist()
-        delivered_pixels = noise.first_box_pixels.tolist()
-        first_draw = env.box_first_draw.tolist()
     rows = []
     for lane, length in enumerate(lengths.tolist()):
         row = score(positions[:length, lane], speed[:length, lane], reference, bool(completed[lane]))
@@ -139,12 +175,14 @@ def evaluate_batch(count, seed, device, teacher_path, student_path, box_xy, box_
             body_relative_rms_m=float(np.sqrt(error[:length, lane].mean())),
             failure_terms=[name for name, mask in failure_masks.items() if mask[lane]],
         )
-        if noise is not None:
+        if track_visibility:
             row.update(
                 first_draw_visible=first_draw[lane],
                 first_clean_pixels=clean_pixels[lane],
                 first_student_pixels=delivered_pixels[lane],
             )
+        if box_xy_bounds is not None:
+            row["initial_box_xy_offset_m"] = (np.asarray(initial[lane][:2]) - reference[0, :2]).tolist()
         rows.append(row)
     return rows
 
@@ -153,6 +191,7 @@ def _summarize(rows: list[dict]) -> dict:
     summary = {
         "successes": sum(row["success"] for row in rows),
         "stable_lifts": sum(row["lift_start"] is not None for row in rows),
+        "stable_setdowns": sum(row["setdown_start"] is not None for row in rows),
         "count": len(rows),
         "outcomes": dict(Counter(row["outcome"] for row in rows)),
         "median_body_relative_rms_m": float(np.median([row["body_relative_rms_m"] for row in rows])),
@@ -225,16 +264,44 @@ def evaluate_camera_dr(teacher: Path, student: Path, trials: int, device: torch.
     return report
 
 
-def log_evaluation_scalars(run_dir: Path, report: dict, step: int) -> None:
-    """Keep evaluation events separate from the active learner's event stream."""
-    with SummaryWriter(run_dir / "evaluation-tb") as writer:
-        for condition, policies in report.items():
-            for policy, stats in policies.items():
-                prefix = f"eval/{condition}/{policy}"
-                count = stats["count"]
-                writer.add_scalar(f"{prefix}/carry_success_rate", stats["successes"] / count, step)
-                writer.add_scalar(f"{prefix}/stable_lift_rate", stats["stable_lifts"] / count, step)
-                writer.add_scalar(f"{prefix}/episodes", count, step)
-                for metric in ("median_box_final_error_m", "first_draw_pass_rate", "first_frame_pass_rate"):
-                    if metric in stats:
-                        writer.add_scalar(f"{prefix}/{metric}", stats[metric], step)
+def evaluate_unfiltered(checkpoint: Path, trials: int, device: torch.device) -> dict:
+    report = {}
+    for condition, xy, yaw in (("fixed_box", 0.0, 0.0), ("box_dr", 0.10, 30.0)):
+        rows = []
+        for start in range(0, trials, 32):
+            rows.extend(
+                evaluate_batch(
+                    min(32, trials - start),
+                    1001 + start,
+                    device,
+                    None,
+                    checkpoint,
+                    xy,
+                    yaw,
+                    False,
+                    noise_strength=1.0,
+                    unfiltered=True,
+                )
+            )
+        summary = _summarize(rows)
+        report[condition] = {"student": summary}
+        print(condition, {key: value for key, value in summary.items() if key != "trials"}, flush=True)
+    return report
+
+
+def evaluation_scalars(report: dict) -> dict[str, float]:
+    values = {}
+    for condition, policies in report.items():
+        for policy, stats in policies.items():
+            prefix = f"eval/{condition}/{policy}"
+            count = stats["count"]
+            values[f"{prefix}/carry_success_rate"] = stats["successes"] / count
+            values[f"{prefix}/stable_lift_rate"] = stats["stable_lifts"] / count
+            if "stable_setdowns" in stats:
+                values[f"{prefix}/stable_setdown_rate"] = stats["stable_setdowns"] / count
+            values[f"{prefix}/episodes"] = count
+            values[f"{prefix}/drop_rate"] = sum(row["slip_start"] is not None for row in stats["trials"]) / count
+            for metric in ("median_box_final_error_m", "first_draw_pass_rate", "first_frame_pass_rate"):
+                if metric in stats:
+                    values[f"{prefix}/{metric}"] = stats[metric]
+    return values

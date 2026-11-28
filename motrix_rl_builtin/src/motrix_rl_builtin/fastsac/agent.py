@@ -22,7 +22,7 @@ from torch import nn, optim
 
 from motrix_rl_builtin.fastsac.buffer import EmpiricalNormalization, SimpleReplayBuffer
 from motrix_rl_builtin.fastsac.config import FastSacAgentCfg
-from motrix_rl_builtin.fastsac.networks import Actor, Critic
+from motrix_rl_builtin.fastsac.networks import Critic, build_actor
 from motrix_rl_builtin.fastsac.window_metrics import WindowMetrics
 
 
@@ -76,18 +76,7 @@ class FastSacAgent:
         # drains them at a logging boundary.
         self.window_metrics = WindowMetrics()
 
-        self.actor = Actor(
-            n_obs=obs_dim,
-            n_act=act_dim,
-            hidden_dim=cfg.actor_hidden_dim,
-            log_std_max=cfg.log_std_max,
-            log_std_min=cfg.log_std_min,
-            use_tanh=cfg.use_tanh,
-            use_layer_norm=cfg.use_layer_norm,
-            action_scale=action_scale,
-            action_bias=action_bias,
-            device=device,
-        )
+        self.actor = build_actor(cfg, obs_dim, act_dim, action_scale, action_bias, device)
         critic_kwargs = dict(
             n_obs=critic_obs_dim,
             n_act=act_dim,
@@ -124,7 +113,11 @@ class FastSacAgent:
         self.alpha_optimizer = optim.AdamW([self.log_alpha], lr=cfg.alpha_learning_rate, betas=(0.9, 0.95), fused=fused)
 
         if cfg.obs_normalization:
-            self.obs_normalizer: nn.Module = EmpiricalNormalization(shape=obs_dim, device=device)
+            self.obs_normalizer: nn.Module = (
+                EmpiricalNormalization(shape=obs_dim, device=device)
+                if cfg.running_actor_normalization
+                else nn.Identity()
+            )
             self.critic_obs_normalizer: nn.Module = EmpiricalNormalization(shape=critic_obs_dim, device=device)
         else:
             self.obs_normalizer = nn.Identity()

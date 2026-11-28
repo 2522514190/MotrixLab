@@ -7,6 +7,12 @@ Importing a task module registers its env config and env class; these
 imports exist for that registration side effect.
 """
 
-from . import backflip, dance, largebox, sbto005_teacher  # noqa: F401
+from . import (  # noqa: F401
+    backflip,
+    dance,
+    largebox,
+    sbto005_student,  # noqa: F401  registers the student task
+    sbto005_teacher,
+)
 
 __all__ = ["backflip", "dance", "largebox", "sbto005_teacher"]

@@ -44,7 +44,7 @@ class Sbto005Actor(Actor):
         for name, expected in (("center", self.action_bias), ("half_range", self.action_scale)):
             torch.testing.assert_close(state[name], expected.cpu(), rtol=0, atol=1e-6)
         self.student.load_state_dict(state, strict=True)
-        
+
         # Handle both old (global log_std) and new (conditional fc_logstd) formats
         if "fc_logstd" in checkpoint:
             # New format: directly load the conditional log_std head

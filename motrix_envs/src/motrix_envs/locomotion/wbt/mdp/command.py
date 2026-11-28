@@ -102,7 +102,7 @@ class WbtMotionCommand(CommandTerm):
     adaptive_bin_failed_count: torch.Tensor
     adaptive_current_bin_failed_count: torch.Tensor
     sampling_cdf: torch.Tensor
-    start_at_timestep_zero_prob: float
+    start_at_timestep_zero_prob: torch.Tensor
     hold_at_clip_end: bool
     sequential_clips: bool
     uniform_ratio: float
@@ -325,7 +325,7 @@ class WbtMotionCommandCfg(CommandCfg):
             sampling_cdf=torch.ones((num_bins,), dtype=torch.float32)
             if num_bins
             else torch.empty((0,), dtype=torch.float32),
-            start_at_timestep_zero_prob=float(self.start_at_timestep_zero_prob),
+            start_at_timestep_zero_prob=torch.tensor(self.start_at_timestep_zero_prob, dtype=torch.float32),
             hold_at_clip_end=self.hold_at_clip_end,
             sequential_clips=self.sequential_clips,
             uniform_ratio=float(self.uniform_ratio),

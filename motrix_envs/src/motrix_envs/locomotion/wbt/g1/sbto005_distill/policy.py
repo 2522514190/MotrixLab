@@ -3,8 +3,6 @@
 
 """Depth-conditioned deterministic SBTO005 policy."""
 
-from math import log
-
 import torch
 from torch import nn
 
@@ -67,7 +65,7 @@ def student_terms(env) -> torch.Tensor:
 
 class GaussianStudent(nn.Module):
     """Tanh-squashed Gaussian with state-conditioned log_std.
-    
+
     Uses the same tanh parameterization as FastSAC Actor for checkpoint compatibility.
     The fc_logstd output is mapped through tanh to [-1, 1], then linearly scaled to [LOG_STD_MIN, LOG_STD_MAX].
     This allows smooth gradients and ensures the RL training can smoothly take over after distillation.

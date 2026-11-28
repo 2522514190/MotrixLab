@@ -3,7 +3,7 @@
 
 """Update-gating and timing-helpers tests for the FastSAC agent/learner."""
 
-from types import SimpleNamespace
+from motrix_rl_builtin.fastsac.config import FastSacAgentCfg
 
 
 def _tiny_agent_cfg(**overrides):
@@ -40,10 +40,9 @@ def _tiny_agent_cfg(**overrides):
         compile=True,
         amp=True,
         amp_dtype="bf16",
-        device=None,
     )
     values.update(overrides)
-    return SimpleNamespace(**values)
+    return FastSacAgentCfg(**values)
 
 
 def test_resume_can_override_learning_rates_while_restoring_optimizer_state() -> None:

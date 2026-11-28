@@ -139,7 +139,7 @@ def test_compiled_compact_reset_keeps_fixed_quaternion_width_across_batch_sizes(
     runtime.compile_enabled = True
     runtime._reset_terms = ((SimResetTermCall(_reset_body_rot, (ConstantArg(AMP),)), 0, ("rotation",)),)
     buffer = torch.full((_NUM_ENVS, 1, 4), -99.0)
-    reset = runtime._build_compiled_reset((buffer,))
+    reset = runtime._build_compiled_reset((buffer,), reset_commands=True)
     reference_ctx = _ctx()
     default_before = torch.get_rng_state().clone()
     for ids in (torch.arange(4), torch.tensor([1, 3]), torch.tensor([2]), torch.tensor([0, 1, 3])):

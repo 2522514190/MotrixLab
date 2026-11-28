@@ -1,4 +1,4 @@
-# Copyright Motphys Technology Co., Ltd. 2026
+# Copyright Motphys Technology Co., Ltd. 2025, 2026
 # SPDX-License-Identifier: Apache-2.0
 
 """Accept only reset placements visible in the student's depth camera."""
@@ -23,23 +23,45 @@ XY_RETRIES = 4
 POSE_RETRIES = 3
 
 
-def reset_visible_box(ctx: ManagerContext, env_ids: torch.Tensor, writes: Map[torch.Tensor], yaw: float) -> None:
+def reset_visible_box(
+    ctx: ManagerContext,
+    env_ids: torch.Tensor,
+    writes: Map[torch.Tensor],
+    yaw: float,
+    xy_low: tuple[float, float],
+    xy_high: tuple[float, float],
+) -> None:
     reset_box(ctx, env_ids, writes, 0.0, yaw)
     x, y = ctx.rand.uniform((env_ids.numel(), 2)).unbind(dim=-1)
     frame_zero = ctx.commands["motion"].steps[env_ids, 0] == 0
-    writes["position"][:, 0, 0].add_(frame_zero * (XY_LOW[0] + (XY_HIGH[0] - XY_LOW[0]) * x))
-    writes["position"][:, 0, 1].add_(frame_zero * (XY_LOW[1] + (XY_HIGH[1] - XY_LOW[1]) * y))
+    writes["position"][:, 0, 0].add_(frame_zero * (xy_low[0] + (xy_high[0] - xy_low[0]) * x))
+    writes["position"][:, 0, 1].add_(frame_zero * (xy_low[1] + (xy_high[1] - xy_low[1]) * y))
 
 
 @configclass(kw_only=True)
-class VisibleBoxResetCfg(BoxResetCfg):
+class AsymmetricBoxResetCfg(BoxResetCfg):
+    xy_low: tuple[float, float] = XY_LOW
+    xy_high: tuple[float, float] = XY_HIGH
+
     def __call__(self, ctx: BuildContext) -> ResetTerm:
-        return ResetTerm(reset_visible_box, self.initial_yaw_noise, writes=super().__call__(ctx).writes)
+        return ResetTerm(
+            reset_visible_box, self.initial_yaw_noise, self.xy_low, self.xy_high, writes=super().__call__(ctx).writes
+        )
 
 
-def configure_visible_box(cfg: Sbto005TeacherCfg) -> None:
+@configclass(kw_only=True)
+class VisibleBoxResetCfg(AsymmetricBoxResetCfg):
+    reject_invisible: bool = True
+
+
+def configure_visible_box(cfg: Sbto005TeacherCfg, *, box_xy_bounds=None, yaw_deg=YAW_DEG) -> None:
+    low, high = box_xy_bounds or (XY_LOW, XY_HIGH)
     cfg.sim_reset.object_state = VisibleBoxResetCfg(
-        body=cfg.sim_reset.object_state.body, initial_yaw_noise=YAW_DEG * (torch.pi / 180)
+        body=cfg.sim_reset.object_state.body,
+        initial_yaw_noise=yaw_deg * (torch.pi / 180),
+        xy_low=low,
+        xy_high=high,
+        reject_invisible=box_xy_bounds is None,
     )
     site = cfg.scene.objs.robot.resolve_name(SITE)
     cfg.queries.data.update(
@@ -50,14 +72,17 @@ def configure_visible_box(cfg: Sbto005TeacherCfg) -> None:
 class VisibleBoxEnv(Sbto005TeacherEnv):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.box_pixel_mask = None
+        if not isinstance(self.cfg.sim_reset.object_state, VisibleBoxResetCfg):
+            return
         lens = projection()
         y, x = torch.meshgrid(torch.arange(HEIGHT) + 0.5, torch.arange(WIDTH) + 0.5, indexing="ij")
         self._rays = torch.stack(((x - lens.cx) / lens.fx, (y - lens.cy) / lens.fy, torch.ones_like(x)), -1).flatten(
             0, 1
         )
         self._box_size = torch.tensor(BOX_HALF_EXTENTS)
-        self._xy_low = torch.tensor(XY_LOW)
-        self._xy_span = torch.tensor(XY_HIGH) - self._xy_low
+        self._xy_low = torch.tensor(self.cfg.sim_reset.object_state.xy_low)
+        self._xy_span = torch.tensor(self.cfg.sim_reset.object_state.xy_high) - self._xy_low
         self._position_rng = torch.Generator().manual_seed(self._build_seed + 71219)
         self.box_pixel_mask = torch.zeros((self.num_envs, 1, HEIGHT, WIDTH), dtype=torch.bool)
         self.box_first_draw = torch.zeros(self.num_envs, dtype=torch.bool)
@@ -94,7 +119,10 @@ class VisibleBoxEnv(Sbto005TeacherEnv):
 
     def _reset_sim_rows(self, env_ids: torch.Tensor, episode_reset: torch.Tensor) -> None:
         super()._reset_sim_rows(env_ids, episode_reset)
+        if self.box_pixel_mask is None:
+            return
         rows = env_ids[episode_reset]
+        rows = rows[self.command_terms["motion"].steps[rows, 0] == 0]
         if not rows.numel():
             return
 
@@ -108,13 +136,18 @@ class VisibleBoxEnv(Sbto005TeacherEnv):
         self.box_first_draw[pending] = False
         self.visibility_counts["resets"] += len(rows)
         self.visibility_counts["first_draw_passes"] += len(rows) - len(pending)
+        if not self.cfg.sim_reset.object_state.reject_invisible:
+            return
 
         for attempt in range(POSE_RETRIES + 1):
             if not pending.numel():
                 break
             if attempt:
                 self.visibility_counts["pose_retries"] += len(pending)
-                super()._reset_sim_rows(pending, torch.ones_like(pending, dtype=torch.bool))
+                # Refresh pose noise without selecting a new reference or counting the failure twice.
+                self._sim_reset_runtime.apply(
+                    self._task_program, pending, torch.ones_like(pending, dtype=torch.bool), reset_commands=False
+                )
                 rotations[pending] = initial_rotation[pending]
                 self._refresh_box_reset(pending)
                 pending = self._unseen(pending)
