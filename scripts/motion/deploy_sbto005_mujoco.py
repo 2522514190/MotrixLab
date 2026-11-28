@@ -155,6 +155,7 @@ class TeacherPlayback:
         self.dr = dr
         self.rng = np.random.default_rng(seed)
         self.box_rng = np.random.default_rng(np.random.SeedSequence([seed, 1]))
+        self.friction_rng = np.random.default_rng(np.random.SeedSequence([seed, 3]))
         self.model = model = mj.MjModel.from_binary_path(str(bundle / "scene.mjb"))
         self.data = mj.MjData(model)
         self.dt = config["control_steps"] * model.opt.timestep
@@ -173,6 +174,8 @@ class TeacherPlayback:
         self.base_qpos, self.base_qvel = free_joint_addresses(model, self.base)
         self.box_qpos, self.box_qvel = free_joint_addresses(model, self.box)
         self.box_geom = model.geom(config["box_geom"]).id
+        if config.get("box_condim") is not None:
+            model.geom_condim[self.box_geom] = config["box_condim"]
         self.hand_geoms = tuple(model.geom(geom).id for geom in config["hand_geoms"])
         body_names = list(motion["body_names"])
         self.ref_base = body_names.index(str(motion["root_body_name"]))
@@ -196,13 +199,20 @@ class TeacherPlayback:
         offset = self.rng.uniform(-cfg["torso_com_offset"], cfg["torso_com_offset"], size=3)
         self.model.geom_friction[floor_geom, 0] = floor_friction
         self.model.geom_friction[self.box_geom, 0] = box_friction
+        for column, key in ((1, "box_spin_friction"), (2, "box_roll_friction")):
+            limits = cfg.get(key)
+            if limits is not None:
+                self.model.geom_friction[self.box_geom, column] = self.friction_rng.uniform(*limits)
         self.model.body_mass[self.box] *= mass_scale
         self.model.body_inertia[self.box] *= mass_scale
         self.model.body_ipos[self.torso] += offset
         mj.mj_setConst(self.model, self.data)
         return {
             "floor_friction": floor_friction,
-            "box_friction": box_friction,
+            "box_friction": float(self.model.geom_friction[self.box_geom, 0]),
+            "box_spin_friction": float(self.model.geom_friction[self.box_geom, 1]),
+            "box_roll_friction": float(self.model.geom_friction[self.box_geom, 2]),
+            "box_condim": int(self.model.geom_condim[self.box_geom]),
             "box_mass_inertia_scale": mass_scale,
             "torso_com_offset_m": offset.tolist(),
         }
@@ -466,8 +476,13 @@ def main() -> None:
     play.add_argument("--seed", type=int, default=0)
     box_xy = play.add_mutually_exclusive_group()
     box_xy.add_argument("--box-xy-dr", type=float, help="Override the bundle's initial box XY half-range in meters")
-    box_xy.add_argument("--box-xy-offset", nargs=2, type=float, metavar=("X", "Y"),
-                        help="Fix the initial box offset from the reference in world X/Y meters")
+    box_xy.add_argument(
+        "--box-xy-offset",
+        nargs=2,
+        type=float,
+        metavar=("X", "Y"),
+        help="Fix the initial box offset from the reference in world X/Y meters",
+    )
     play.add_argument("--viewer", action="store_true", help="Open the interactive MuJoCo viewer")
     play.add_argument("--report", type=Path, help="Write a copy of the JSON evaluation report")
     args = parser.parse_args()

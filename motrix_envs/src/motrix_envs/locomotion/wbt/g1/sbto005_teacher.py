@@ -203,6 +203,14 @@ class TeacherRandomizationCfg:
     torso_com_offset: float = 0.02
     box_mass_scale: tuple[float, float] = (0.8, 1.25)
     box_sliding_friction: tuple[float, float] = (0.4, 0.8)
+    box_spin_friction: tuple[float, float] | None = None
+    box_roll_friction: tuple[float, float] | None = None
+
+
+def configure_box_friction(cfg: "Sbto005TeacherCfg", ranges: tuple[tuple[float, float], ...]) -> None:
+    dr = cfg.randomization
+    dr.box_sliding_friction, dr.box_spin_friction, dr.box_roll_friction = ranges
+    cfg.scene.objs.box.model.geoms[0].condim = 6
 
 
 @configclass(frozen=True, kw_only=True)
@@ -413,6 +421,9 @@ class Sbto005TeacherEnv(ManagerEnv):
         amp = dr.torso_com_offset
         com_offset = torch.empty((self.num_envs, 1, 3)).uniform_(-amp, amp, generator=generator)
         program.buffer("torso_com")[:] = nominal["torso_com"] + com_offset
+        for index, limits in enumerate((dr.box_spin_friction, dr.box_roll_friction), start=1):
+            if limits is not None:
+                program.buffer("box_friction")[:, 0, index].uniform_(*limits, generator=generator)
         return program
 
     def init_state(self):
