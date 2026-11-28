@@ -20,32 +20,10 @@ import numpy as np
 BUNDLE_VERSION = 1
 
 
-def export_bundle(run_dir: Path, motion: Path, bundle: Path) -> None:
+def compile_scene(cfg, env, motion: Path, configure_spec: Callable[[mj.MjSpec], None] | None = None):
     from motrix_env_mujoco.compiler import MuJoCoSceneCompiler
-    from motrix_envs.locomotion.wbt.g1.sbto005_teacher import (
-        BOX_GEOM,
-        BOX_LINK,
-        HAND_GEOMS,
-        MOTION_ENV_VAR,
-        TASK,
-        Sbto005TeacherEnv,
-        make_sbto005_teacher_cfg,
-    )
-    from motrix_rl.checkpoints import best_policy
-    from motrix_rl.deploy.onnx import export_onnx
-    from motrix_rl.runs import open_run_context
+    from motrix_envs.locomotion.wbt.g1.sbto005_teacher import BOX_GEOM, BOX_LINK, HAND_GEOMS, TASK
 
-    if bundle.exists():
-        raise FileExistsError(f"Choose a new deployment bundle directory: {bundle}")
-    run = open_run_context(run_dir)
-    metadata = run.metadata
-    identity = (metadata.env_name, metadata.rllib, metadata.train_backend, metadata.algo)
-    if identity != (TASK, "motrix", "torch", "fastsac"):
-        raise ValueError(f"Expected a Motrix Torch FastSAC run for {TASK}: {run_dir}")
-
-    os.environ[MOTION_ENV_VAR] = str(motion.resolve())
-    cfg = make_sbto005_teacher_cfg()
-    env = Sbto005TeacherEnv(cfg, backend=metadata.sim, headless=True, seed=0)
     term = env.action_terms["joint_position"]
     state = term.state
     joint_names = tuple(actuator.target_name for actuator in env.action_actuators["joint_position"])
@@ -73,6 +51,8 @@ def export_bundle(run_dir: Path, motion: Path, bundle: Path) -> None:
 
     spec = MuJoCoSceneCompiler().create_spec(cfg.scene, cfg.sim)
     spec.body(BOX_LINK).add_freejoint()
+    if configure_spec is not None:
+        configure_spec(spec)
     model = spec.compile()
     control_steps = round(cfg.ctrl_dt / model.opt.timestep)
     if not np.isclose(control_steps * model.opt.timestep, cfg.ctrl_dt):
@@ -90,7 +70,6 @@ def export_bundle(run_dir: Path, motion: Path, bundle: Path) -> None:
     config = {
         "version": BUNDLE_VERSION,
         "task": TASK,
-        "source_checkpoint": str(best_policy(metadata, run.run_dir).resolve()),
         "mujoco_version": mj.__version__,
         "control_steps": control_steps,
         "joints": joint_names,
@@ -117,12 +96,39 @@ def export_bundle(run_dir: Path, motion: Path, bundle: Path) -> None:
         | {"box_pose": policy.box_pose.noise, "box_pose_error": policy.box_pose_error.noise},
         "base_angular_velocity_scale": policy.base_ang_vel.scale,
     }
+    return model, config, layout.size
+
+
+def export_bundle(run_dir: Path, motion: Path, bundle: Path) -> None:
+    from motrix_envs.locomotion.wbt.g1.sbto005_teacher import (
+        MOTION_ENV_VAR,
+        TASK,
+        Sbto005TeacherEnv,
+        make_sbto005_teacher_cfg,
+    )
+    from motrix_rl.checkpoints import best_policy
+    from motrix_rl.deploy.onnx import export_onnx
+    from motrix_rl.runs import open_run_context
+
+    if bundle.exists():
+        raise FileExistsError(f"Choose a new deployment bundle directory: {bundle}")
+    run = open_run_context(run_dir)
+    metadata = run.metadata
+    identity = (metadata.env_name, metadata.rllib, metadata.train_backend, metadata.algo)
+    if identity != (TASK, "motrix", "torch", "fastsac"):
+        raise ValueError(f"Expected a Motrix Torch FastSAC run for {TASK}: {run_dir}")
+
+    os.environ[MOTION_ENV_VAR] = str(motion.resolve())
+    cfg = make_sbto005_teacher_cfg()
+    env = Sbto005TeacherEnv(cfg, backend=metadata.sim, headless=True, seed=0)
+    model, config, observation_size = compile_scene(cfg, env, motion)
+    config["source_checkpoint"] = str(best_policy(metadata, run.run_dir).resolve())
     bundle.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=bundle.parent, prefix=f".{bundle.name}-") as directory:
         staging = Path(directory) / "bundle"
         artifact = export_onnx(run_dir, staging / "policy.onnx")
         tensor_sizes = (artifact.report.input_spec.shape[-1], artifact.report.output_spec.shape[-1])
-        if tensor_sizes != (layout.size, len(joint_names)):
+        if tensor_sizes != (observation_size, len(config["joints"])):
             raise ValueError("The exported actor dimensions do not match the teacher task.")
         mj.mj_saveModel(model, str(staging / "scene.mjb"))
         shutil.copyfile(motion, staging / "motion.npz")
@@ -253,39 +259,40 @@ class TeacherPlayback:
         data.ctrl[self.actuator_ids] = self.target(self.previous_action)
         mj.mj_forward(self.model, data)
 
+    def state_terms(self, frame: int) -> dict[str, np.ndarray]:
+        data, motion = self.data, self.motion
+        torso_inverse = data.xmat[self.torso].reshape(3, 3).T
+        return {
+            "motion_joint": np.r_[motion["joint_pos"][frame], motion["joint_vel"][frame]],
+            "motion_ref_ori_b": (torso_inverse @ self.ref_torso_matrix[frame])[:2].ravel(),
+            "base_ang_vel": data.qvel[self.base_qvel + 3 : self.base_qvel + 6]
+            * self.config["base_angular_velocity_scale"],
+            "dof_pos": data.qpos[self.joint_qpos] - self.joint_config["default"],
+            "dof_vel": data.qvel[self.joint_qvel],
+            "actions": self.previous_action,
+        }
+
+    def add_observation_noise(self, name: str, value: np.ndarray) -> np.ndarray:
+        amplitude = self.config["observation_noise"].get(name)
+        if self.dr and amplitude is not None:
+            return value + self.rng.uniform(-amplitude, amplitude, size=value.shape)
+        return value
+
     def observation(self, frame: int) -> np.ndarray:
         data, motion = self.data, self.motion
         torso_inverse = data.xmat[self.torso].reshape(3, 3).T
         box_position = data.xpos[self.box]
         box_local = torso_inverse @ data.xmat[self.box].reshape(3, 3)
         desired_box_local = torso_inverse @ self.ref_box_matrix[frame]
-        noisy_terms = {
-            "motion_ref_ori_b": (torso_inverse @ self.ref_torso_matrix[frame])[:2].ravel(),
-            "base_ang_vel": data.qvel[self.base_qvel + 3 : self.base_qvel + 6]
-            * self.config["base_angular_velocity_scale"],
-            "dof_pos": data.qpos[self.joint_qpos] - self.joint_config["default"],
-            "dof_vel": data.qvel[self.joint_qvel],
-            "box_pose": np.r_[torso_inverse @ (box_position - data.xpos[self.torso]), box_local[:2].ravel()],
-            "box_pose_error": np.r_[
-                torso_inverse @ (motion["ext_object_pos_w"][frame] - box_position),
-                (desired_box_local @ box_local.T)[:2].ravel(),
-            ],
-        }
-        if self.dr:
-            for key, value in noisy_terms.items():
-                amplitude = self.config["observation_noise"][key]
-                value += self.rng.uniform(-amplitude, amplitude, size=value.shape)
-        return np.r_[
-            motion["joint_pos"][frame],
-            motion["joint_vel"][frame],
-            noisy_terms["motion_ref_ori_b"],
-            noisy_terms["base_ang_vel"],
-            noisy_terms["dof_pos"],
-            noisy_terms["dof_vel"],
-            self.previous_action,
-            noisy_terms["box_pose"],
-            noisy_terms["box_pose_error"],
-        ].astype(np.float32)
+        terms = self.state_terms(frame)
+        terms["box_pose"] = np.r_[torso_inverse @ (box_position - data.xpos[self.torso]), box_local[:2].ravel()]
+        terms["box_pose_error"] = np.r_[
+            torso_inverse @ (motion["ext_object_pos_w"][frame] - box_position),
+            (desired_box_local @ box_local.T)[:2].ravel(),
+        ]
+        return np.concatenate([self.add_observation_noise(name, value) for name, value in terms.items()]).astype(
+            np.float32
+        )
 
     def target(self, action: np.ndarray) -> np.ndarray:
         cfg = self.joint_config
