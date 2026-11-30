@@ -212,3 +212,26 @@ def test_disabled_field_is_rejected_and_miss_is_not_normalized(tmp_path):
     backend.step(1)
     program.execute()
     np.testing.assert_array_equal(program["depth"], -1)
+
+
+def test_snapshot_camera_fresh_views_do_not_change_physics(tmp_path):
+    backend = camera_backend(tmp_path, exclude="none")
+    reads = backend.compile_reads({"depth": RaycastCameraImageQuery(sensor="camera")})
+    backend.step(1)
+    reads.execute()
+    baseline = reads["depth"].clone()
+    snapshot = backend.create_depth_snapshot("camera")
+    poses = torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]])
+    q, v = backend._data.dof_pos.copy(), backend._data.dof_vel.copy()
+    np.testing.assert_allclose(snapshot.capture(poses), baseline, atol=1e-5)
+    poses[:, 2] = torch.tensor([1.0, 2.0])
+    changed = snapshot.capture(poses)
+    np.testing.assert_allclose(changed[:, 0, 0], [3.9, 2.9], atol=1e-5)
+    partial = snapshot.capture(poses[1:], env_ids=torch.tensor([1]))
+    np.testing.assert_allclose(partial, changed[1:], atol=1e-5)
+    poses[:, 2] = 0
+    np.testing.assert_allclose(snapshot.capture(poses), baseline, atol=1e-5)
+    np.testing.assert_array_equal(backend._data.dof_pos, q)
+    np.testing.assert_array_equal(backend._data.dof_vel, v)
+    reads.execute()
+    np.testing.assert_array_equal(reads["depth"], baseline)

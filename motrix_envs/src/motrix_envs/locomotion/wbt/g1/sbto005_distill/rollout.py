@@ -96,6 +96,7 @@ def make_env(
     *,
     camera: bool = True,
     evaluation: bool = False,
+    snapshot_camera: bool = False,
     box_xy: float = 0.10,
     box_yaw: float = 30.0,
     perturbations: bool = True,
@@ -141,6 +142,10 @@ def make_env(
             model = Path(directory) / "g1.xml"
             isolate_head_for_rays(Path(cfg.scene.objs.robot.model.file), model)
             attach_depth_camera(cfg, robot_mjcf=model)
+            if snapshot_camera:
+                # Reset still invalidates this nominal visibility frame. During
+                # an episode, the independent sampler owns all new depth frames.
+                cfg.scene.sensors.student_depth.update_period = 1e9
         if visible_box or box_xy_bounds is not None:
             if not camera:
                 raise ValueError("The visible box reset requires the student's depth camera.")
@@ -148,7 +153,10 @@ def make_env(
             env_cls = VisibleEvaluationEnv if evaluation else VisibleBoxEnv
         else:
             env_cls = EvaluationEnv if evaluation else env_type
-        return env_cls(cfg, num_envs=count, backend="motrixsim", seed=seed, headless=True)
+        env = env_cls(cfg, num_envs=count, backend="motrixsim", seed=seed, headless=True)
+        if snapshot_camera:
+            env.depth_snapshot = env.sim.create_depth_snapshot(DEPTH)
+        return env
 
 
 def make_teacher(checkpoint_path: Path, env: Sbto005TeacherEnv, device: torch.device):

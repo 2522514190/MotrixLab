@@ -297,9 +297,11 @@ void G1Backend::close() {
   }
   if (publish_damping) publish(outgoing);
   if (writer_thread_.joinable()) writer_thread_.join();
-  std::lock_guard<std::mutex> lock(mutex_);
+  // Subscriber destruction joins its callback thread, which may need mutex_.
+  // Finish transport teardown without holding the state lock.
   publisher_.reset();
   subscriber_.reset();
+  std::lock_guard<std::mutex> lock(mutex_);
   opened_ = false;
   closed_ = true;
 }

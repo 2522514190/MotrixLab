@@ -52,6 +52,9 @@ COMPARISON_PROFILES = {
         "box_condim": 6,
     },
 }
+for _profile in ("old_depth_dr", "gru_depth_dr"):
+    COMPARISON_PROFILES[_profile] = COMPARISON_PROFILES["previous_dr"] | {"trials": 200}
+
 CRITERIA = {
     "lift_height_m": 0.25,
     "lift_duration_s": 0.50,
@@ -86,6 +89,16 @@ def load_policy(bundle):
 
 
 def profile_config(config, profile):
+    if profile in ("old_depth_dr", "gru_depth_dr"):
+        config, dr = profile_config(config, "previous_dr")
+        settings = config["depth_noise"] | {
+            "max_lag": 3 if profile == "gru_depth_dr" else 2,
+            "hold_probability": 0.1 if profile == "gru_depth_dr" else 0.05,
+        }
+        return config | {
+            "depth_pipeline": "gru_v1" if profile == "gru_depth_dr" else "original",
+            "depth_noise": settings,
+        }, dr
     if profile in COMPARISON_PROFILES:
         comparison = COMPARISON_PROFILES[profile]
         domain = config["domain"] | {}
@@ -122,6 +135,7 @@ def profile_config(config, profile):
 
 def assess_trial(config, motion, actor, bundle, dr, seed, *, capture=None, capture_policy=None):
     """Score a trial, optionally capturing its initial and post-control-step states."""
+    actor.reset()
     sim = StudentPlayback(bundle, config, motion, dr, seed)
     model, data = sim.model, sim.data
     if capture is not None:
@@ -156,6 +170,9 @@ def assess_trial(config, motion, actor, bundle, dr, seed, *, capture=None, captu
             "torso_z_error",
             "torso_tilt",
             "joint_error",
+            "joint_velocity",
+            "torso_pitch",
+            "depth_age_s",
             "target",
             "left_on_floor",
             "right_on_floor",
@@ -203,6 +220,11 @@ def assess_trial(config, motion, actor, bundle, dr, seed, *, capture=None, captu
             "torso_z_error": abs(data.xpos[sim.torso, 2] - ref_body[ref, sim.ref_torso, 2]),
             "torso_tilt": angle(data.xmat[sim.torso, 8]),
             "joint_error": data.qpos[sim.joint_qpos] - motion["joint_pos"][ref],
+            "joint_velocity": data.qvel[sim.joint_qvel].copy(),
+            "torso_pitch": np.arctan2(
+                -data.xmat[sim.torso, 6], np.hypot(data.xmat[sim.torso, 0], data.xmat[sim.torso, 3])
+            ),
+            "depth_age_s": sim.depth_age,
             "target": data.ctrl[sim.actuator_ids].copy(),
             "left_on_floor": bool(grounded & left),
             "right_on_floor": bool(grounded & right),
@@ -272,10 +294,37 @@ def assess_trial(config, motion, actor, bundle, dr, seed, *, capture=None, captu
         "carry_distance_ok": carry_fraction >= thresholds["carry_progress_fraction"],
         "box_settled": box_ok,
     }
+    bend_count = min(123, steps)
+    bend_names = (
+        "left_hip_pitch_joint",
+        "right_hip_pitch_joint",
+        "left_knee_joint",
+        "right_knee_joint",
+        "waist_pitch_joint",
+    )
+    bend_ids = [config["joints"].index(name) for name in bend_names]
+    bend_target = trace["target"][:bend_count, bend_ids]
+    target_velocity = np.diff(bend_target, axis=0) / sim.dt
+    target_acceleration = np.diff(target_velocity, axis=0) / sim.dt
+    joint_acceleration = np.diff(trace["joint_velocity"][:bend_count, bend_ids], axis=0) / sim.dt
+    pitch_velocity = np.diff(np.unwrap(trace["torso_pitch"][:bend_count])) / sim.dt
+    bend_metrics = {
+        "bend_torso_pitch_speed_peak_deg_s": float(np.rad2deg(np.abs(pitch_velocity).max()))
+        if bend_count > 1
+        else None,
+        "bend_joint_speed_peak_rad_s": float(np.abs(trace["joint_velocity"][:bend_count, bend_ids]).max()),
+        "bend_joint_acceleration_rms_rad_s2": rms(joint_acceleration) if bend_count > 1 else None,
+        "bend_target_speed_peak_rad_s": float(np.abs(target_velocity).max()) if bend_count > 1 else None,
+        "bend_target_acceleration_rms_rad_s2": rms(target_acceleration) if bend_count > 2 else None,
+        "depth_age_mean_s": float(trace["depth_age_s"].mean()) if sim.recurrent_depth is not None else None,
+        "depth_age_p95_s": float(np.percentile(trace["depth_age_s"], 95)) if sim.recurrent_depth is not None else None,
+        "depth_age_max_s": float(trace["depth_age_s"].max()) if sim.recurrent_depth is not None else None,
+    }
     placement_error = np.linalg.norm(trace["box"][-1, :2] - ref_box[-1, :2])
     return {
         "seed": seed,
         "steps": steps,
+        **bend_metrics,
         # Task success deliberately excludes only final box-placement error.
         "success": all(flags.values()),
         "success_without_final_box_error": all(flags.values()),

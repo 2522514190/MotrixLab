@@ -349,6 +349,11 @@ class MotrixSimBackend(SimBackend):
 
     name = "motrixsim"
 
+    def create_depth_snapshot(self, sensor_name: str):
+        from motrix_env_motrixsim.depth_snapshot import DepthSnapshot
+
+        return DepthSnapshot(self, sensor_name)
+
     def __init__(self, scene: SceneCfg, sim: SimCfg, num_envs: int, *, render: RenderConfig | None = None) -> None:
         super().__init__(scene, sim, num_envs, render=render)
         self._model: mtx.SceneModel = MotrixSimSceneCompiler().compile(scene, sim, render=render)

@@ -102,11 +102,13 @@ class HardwareController:
         self.started = False
         self.stop_requested = False
         self.preparation_command = None
+        self.reported_startup_phase = None
 
     def reset(self, state):
         self.startup.reset(state)
         self.started = self.stop_requested = False
         self.preparation_command = None
+        self.reported_startup_phase = None
 
     def request_stop(self):
         self.stop_requested = True
@@ -118,6 +120,10 @@ class HardwareController:
         loop.recording.check()
         if not self.started:
             decision = self.startup.step(state, context)
+            if self.startup.phase != self.reported_startup_phase:
+                self.reported_startup_phase = self.startup.phase
+                loop.recording.phase = self.startup.phase
+                print(f"Startup phase: {self.startup.phase}", flush=True)
             if not decision.complete:
                 self.preparation_command = decision.command
                 return decision
@@ -300,6 +306,7 @@ def main():
     cfg = json.loads((args.bundle / "deployment.json").read_text())
     replay = DepthReplay(args.replay_depth, args.bundle, cfg) if args.replay_depth else None
     depth_source = nullcontext(replay) if replay is not None else Camera(args.camera, cfg["camera"])
+    loop = None
     try:
         with depth_source as camera:
             if replay is None:
@@ -315,6 +322,9 @@ def main():
                 recording.check()
     except KeyboardInterrupt:
         result = dict(stop="manual_stop")
+    finally:
+        if loop is not None:
+            loop.policy.reset()
     print(json.dumps(result), flush=True)
     return 0 if result.get("success", True) else 1
 

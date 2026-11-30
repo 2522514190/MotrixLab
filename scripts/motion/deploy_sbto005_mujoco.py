@@ -46,8 +46,8 @@ def compile_scene(cfg, env, motion: Path, configure_spec: Callable[[mj.MjSpec], 
         "box_pose",
         "box_pose_error",
     )
-    if observation_terms != expected_terms or layout.history_length != 1 or state.delay_hi:
-        raise ValueError("The trained policy observation layout or action delay is unsupported.")
+    if observation_terms != expected_terms or layout.history_length != 1:
+        raise ValueError("The trained policy observation layout is unsupported.")
 
     spec = MuJoCoSceneCompiler().create_spec(cfg.scene, cfg.sim)
     spec.body(BOX_LINK).add_freejoint()
@@ -84,6 +84,9 @@ def compile_scene(cfg, env, motion: Path, configure_spec: Callable[[mj.MjSpec], 
             "bad_body_z": terminations.bad_body_z.threshold,
         },
         "domain": asdict(cfg.randomization),
+        "dynamics": asdict(cfg.dynamics),
+        "box_y_range_m": reset.object_state.initial_y_range,
+        "box_yaw_dr_rad": reset.object_state.initial_yaw_noise,
         "box_xy_dr_m": reset.object_state.initial_xy_noise,
         "reset_noise": {
             key: (np.asarray(getattr(reset, key).noise) * getattr(reset, key).noise_scale).tolist()
@@ -191,7 +194,38 @@ class TeacherPlayback:
         self.ref_torso_matrix = np.stack([matrix(q) for q in motion["body_quat_w"][:, self.ref_torso]])
         self.ref_box_matrix = np.stack([matrix(q) for q in motion["ext_object_quat_w"]])
         self.previous_action = np.zeros(len(joint_ids), dtype=np.float32)
+        self._nominal_gain = model.actuator_gainprm.copy()
+        self._nominal_bias = model.actuator_biasprm.copy()
+        self.dynamics_rng = np.random.default_rng(np.random.SeedSequence([seed, 7]))
+        self.delay_steps = 0
+        self.action_history = []
         self.domain_sample = self.apply_domain()
+        dynamics = config.get("dynamics", {})
+        if self.dr and dynamics.get("enabled", False):
+            self.delay_steps = int(
+                dynamics.get(
+                    "fixed_delay",
+                    self.dynamics_rng.integers(dynamics["delay_steps"][0], dynamics["delay_steps"][1] + 1),
+                )
+            )
+            samples = [
+                self.dynamics_rng.uniform(*dynamics[key], size=len(joint_ids))
+                for key in ("kp_scale", "kd_scale", "strength_scale", "extra_damping_fraction")
+            ]
+            kp_scale, kd_scale, strength, extra = samples
+            ids = self.actuator_ids
+            kp = self._nominal_gain[ids, 0] * kp_scale * strength
+            kd = -self._nominal_bias[ids, 2] * (kd_scale * strength + extra)
+            model.actuator_gainprm[ids, 0] = kp
+            model.actuator_biasprm[ids, 1] = -kp
+            model.actuator_biasprm[ids, 2] = -kd
+            self.domain_sample.update(
+                action_delay_steps=self.delay_steps,
+                kp_scale=kp_scale.tolist(),
+                kd_scale=kd_scale.tolist(),
+                motor_strength=strength.tolist(),
+                extra_damping_fraction=extra.tolist(),
+            )
         self.reset()
 
     def apply_domain(self) -> dict:
@@ -251,12 +285,24 @@ class TeacherPlayback:
         offset = self.config.get("box_xy_offset_m")
         if offset is None and self.dr and (amplitude := self.config.get("box_xy_dr_m", 0.0)):
             offset = self.box_rng.uniform(-amplitude, amplitude, size=2)
+            if (bounds := self.config.get("box_y_range_m")) is not None:
+                offset[1] = self.box_rng.uniform(*bounds)
         if offset is not None:
             data.qpos[self.box_qpos : self.box_qpos + 2] += offset
             self.domain_sample["box_initial_offset_xy_m"] = list(offset)
-        data.qpos[self.box_qpos + 3 : self.box_qpos + 7] = motion["ext_object_quat_w"][0]
+        box_quat = motion["ext_object_quat_w"][0].astype(np.float64)
+        yaw_amplitude = self.config.get("box_yaw_dr_rad", 0.0)
+        if self.dr and yaw_amplitude:
+            yaw = self.box_rng.uniform(-yaw_amplitude, yaw_amplitude)
+            yaw_quat = np.array([np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)])
+            mj.mju_mulQuat(box_quat, yaw_quat, motion["ext_object_quat_w"][0].astype(np.float64))
+            self.domain_sample["box_initial_yaw_rad"] = float(yaw)
+        data.qpos[self.box_qpos + 3 : self.box_qpos + 7] = box_quat
         data.qvel[self.box_qvel : self.box_qvel + 3] = motion["ext_object_lin_vel_w"][0]
-        data.ctrl[self.actuator_ids] = self.target(self.previous_action)
+        self.action_history = []
+        self._hold_target = data.qpos[self.joint_qpos].copy()
+        self.applied_target = self._hold_target.copy() if self.delay_steps else self.target(self.previous_action)
+        data.ctrl[self.actuator_ids] = self.applied_target
         mj.mj_forward(self.model, data)
 
     def state_terms(self, frame: int) -> dict[str, np.ndarray]:
@@ -300,7 +346,14 @@ class TeacherPlayback:
 
     def step(self, action: np.ndarray) -> None:
         self.previous_action[:] = np.clip(action, *self.joint_config["action_limits"])
-        self.data.ctrl[self.actuator_ids] = self.target(self.previous_action)
+        self.action_history.append(self.previous_action.copy())
+        if len(self.action_history) <= self.delay_steps:
+            self.applied_target = self._hold_target.copy()
+        else:
+            self.applied_target = self.target(self.action_history[-self.delay_steps - 1])
+        if len(self.action_history) > self.delay_steps + 1:
+            self.action_history.pop(0)
+        self.data.ctrl[self.actuator_ids] = self.applied_target
         mj.mj_step(self.model, self.data, nstep=self.config["control_steps"])
         mj.mj_forward(self.model, self.data)
 

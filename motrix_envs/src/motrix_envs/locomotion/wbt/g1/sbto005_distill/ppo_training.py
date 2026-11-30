@@ -69,6 +69,8 @@ class PpoFinetuneSpec:
     minibatches: int = 8
     freeze_cnn: bool = False
     hand_contact_weight: float = 5.0
+    action_rate_weight: float | None = None
+    joint_acceleration_weight: float | None = None
     hand_contact_reward: str = "binary"
     hand_contact_curriculum: HandContactCurriculumCfg | None = None
     distill_box_dr: bool = False
@@ -101,6 +103,9 @@ class PpoFinetuneSpec:
             raise ValueError("An explicit CPU budget must provide at least four cores.")
         if min(self.warmup_iters, self.actor_lr_settle_iters, self.eval_interval, self.eval_trials) < 0:
             raise ValueError("Warmup and evaluation counts must be nonnegative.")
+        for weight in (self.action_rate_weight, self.joint_acceleration_weight):
+            if weight is not None and (not isfinite(weight) or weight > 0):
+                raise ValueError("Smoothness reward weights must be finite and nonpositive.")
         if self.hand_contact_reward not in ("binary", "grasp"):
             raise ValueError("Hand contact reward must be binary or grasp.")
         if self.distill_box_dr and (
@@ -189,6 +194,10 @@ def make_ppo_env(spec: PpoFinetuneSpec, device: torch.device) -> Sbto005StudentE
     if spec.box_xy_ramp_end:
         cfg.sim_reset.object_state.initial_xy_noise = torch.tensor(spec.box_xy_at(0), dtype=torch.float32)
     cfg.hand_contact_curriculum = spec.hand_contact_curriculum
+    if spec.action_rate_weight is not None:
+        cfg.rewards.action_rate_l2.weight = spec.action_rate_weight
+    if spec.joint_acceleration_weight is not None:
+        cfg.rewards.joint_acceleration.weight = spec.joint_acceleration_weight
     env = Sbto005StudentEnv(cfg, num_envs=spec.envs, backend="motrixsim", seed=spec.seed, headless=True)
     env.set_depth_device(device)
     env.set_depth_noise_strength(spec.depth_noise_start)

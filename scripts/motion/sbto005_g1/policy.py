@@ -41,10 +41,12 @@ class TrackingPolicy:
         )
         if shapes != (config["inputs"], config["outputs"]):
             raise ValueError(f"ONNX does not match deployment.json: {shapes}")
+        self.recurrent = "h_in" in config["inputs"]
         self.reset()
 
     def reset(self):
         self.tick = 0
+        self.h = np.zeros((1, 1, 256), dtype=np.float32)
 
     @property
     def ref(self):
@@ -57,7 +59,17 @@ class TrackingPolicy:
     def infer(self, state, depth):
         if not np.isfinite(state).all():
             raise RuntimeError("Non-finite policy state")
-        action = self.session.run(["actions"], {"state": state.reshape(1, 154), "depth": depth})[0][0]
+        if self.recurrent:
+            output, hidden = self.session.run(
+                ["action", "h_out"], {"obs_prop": state.reshape(1, 154), "depth": depth, "h_in": self.h}
+            )
+            if not np.isfinite(output).all() or not np.isfinite(hidden).all():
+                self.reset()
+                raise RuntimeError("Non-finite recurrent policy output")
+            action = output[0]
+            self.h = hidden
+        else:
+            action = self.session.run(["actions"], {"state": state.reshape(1, 154), "depth": depth})[0][0]
         if not np.isfinite(action).all():
             raise RuntimeError("Non-finite policy action")
         return np.clip(action, *self.action_limits)

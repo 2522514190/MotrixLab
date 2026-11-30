@@ -135,6 +135,8 @@ def main():
         "desired_kl",
         "clip",
         "hand_contact_weight",
+        "action_rate_weight",
+        "joint_acceleration_weight",
         "box_xy",
         "box_yaw",
         "depth_noise_start",

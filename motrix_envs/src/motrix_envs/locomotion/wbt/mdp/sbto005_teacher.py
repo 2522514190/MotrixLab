@@ -35,6 +35,7 @@ def reset_box(
     writes: Map[torch.Tensor],
     initial_xy_noise: float | torch.Tensor,
     initial_yaw_noise: float,
+    initial_y_range: tuple[float, ...] = (),
 ) -> None:
     motion = ctx.commands["motion"]
     frames = motion.steps[env_ids, 0]
@@ -45,6 +46,10 @@ def reset_box(
         offset = (2 * ctx.rand.uniform((env_ids.numel(), 2), device=env_ids.device) - 1) * initial_xy_noise
         # Later reference starts must retain the box pose paired with the robot.
         position[:, :2] += offset * (frames == 0)[:, None]
+    if initial_y_range:
+        low, high = initial_y_range
+        offset_y = ctx.rand.uniform((env_ids.numel(),), device=env_ids.device) * (high - low) + low
+        position[:, 1] = extensions["object_pos_w"].data[frames, 1] + offset_y * (frames == 0)
     rotation = extensions["object_quat_w"].data[frames]
     if initial_yaw_noise:
         yaw = (2 * ctx.rand.uniform((env_ids.numel(),), device=env_ids.device) - 1) * initial_yaw_noise
@@ -60,12 +65,14 @@ class BoxResetCfg(ResetTermCfg):
     body: str
     initial_xy_noise: float | torch.Tensor = 0.0
     initial_yaw_noise: float = 0.0
+    initial_y_range: tuple[float, float] | None = None
 
     def __call__(self, ctx: BuildContext) -> ResetTerm:
         return ResetTerm(
             reset_box,
             self.initial_xy_noise,
             self.initial_yaw_noise,
+            self.initial_y_range if self.initial_y_range is not None else (),
             writes={
                 "position": BodyPositionWrite((self.body,)),
                 "rotation": BodyRotationWrite((self.body,)),

@@ -40,7 +40,14 @@ from motrix_env_core.sim.model import (
     LinkCenterOfMassQuery,
     LinkInertiaQuery,
 )
-from motrix_env_core.sim.write import GeomFrictionWrite, LinkComWrite, LinkInertiaWrite, LinkMassWrite
+from motrix_env_core.sim.write import (
+    ActuatorDampingWrite,
+    ActuatorKpWrite,
+    GeomFrictionWrite,
+    LinkComWrite,
+    LinkInertiaWrite,
+    LinkMassWrite,
+)
 from motrix_env_core.torch_manager.runtime import TorchTaskProgram
 from motrix_envs.config.scene.standard import StandardSceneObjsCfg
 from motrix_envs.locomotion.wbt.cfg import CommandsCfg, ObservationsCfg, ResetCfg, RewardsCfg
@@ -53,6 +60,12 @@ from motrix_envs.locomotion.wbt.mdp.rewards import (
     GlobalRefPositionRewardCfg,
     RelativeBodyOrientationRewardCfg,
     RelativeBodyPositionRewardCfg,
+)
+from motrix_envs.locomotion.wbt.mdp.sbto005_dynamics import (
+    BendingJointSpeedCfg,
+    TeacherDynamicsCfg,
+    TorsoPitchSpeedCfg,
+    effective_gains,
 )
 from motrix_envs.locomotion.wbt.mdp.sbto005_teacher import (
     CONTACT_CHANNEL,
@@ -116,6 +129,8 @@ class TeacherRewardsCfg(RewardsCfg):
         weight=1.0, sigma=4.4721
     )
     motion_joint_pos: JointPositionRewardCfg = JointPositionRewardCfg(weight=2.0, sigma=0.4472)
+    bending_joint_speed: BendingJointSpeedCfg = BendingJointSpeedCfg(weight=0.0)
+    torso_pitch_speed: TorsoPitchSpeedCfg = TorsoPitchSpeedCfg(weight=0.0)
     action_rate_l2: ActionRateRewardCfg = ActionRateRewardCfg(weight=-0.1)
     box_position: BoxRewardCfg = BoxRewardCfg(weight=1.0, sigma=0.4247, quantity="position")
     box_orientation: BoxRewardCfg = BoxRewardCfg(weight=1.0, sigma=0.5372, quantity="orientation")
@@ -237,6 +252,7 @@ class Sbto005TeacherCfg(G1WbtEnvCfg):
     terminations: TeacherTerminationsCfg = TeacherTerminationsCfg()
     observations: TeacherObservationsCfg = TeacherObservationsCfg()
     randomization: TeacherRandomizationCfg = TeacherRandomizationCfg()
+    dynamics: TeacherDynamicsCfg = TeacherDynamicsCfg()
     hand_contact_curriculum: HandContactCurriculumCfg | None = None
 
     def for_play(self) -> "Sbto005TeacherCfg":
@@ -256,8 +272,11 @@ class Sbto005TeacherCfg(G1WbtEnvCfg):
         policy.box_pose.noise = 0.0
         policy.box_pose_error.noise = 0.0
         cfg.sim_reset.object_state.initial_xy_noise = 0.0
+        cfg.sim_reset.object_state.initial_y_range = None
         cfg.sim_reset.object_state.initial_yaw_noise = 0.0
         cfg.randomization.enabled = False
+        cfg.dynamics.enabled = False
+        cfg.actions.joint_position.action_delay_steps = (0, 0)
         return cfg
 
 
@@ -330,10 +349,33 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
             raise ValueError(message)
         cfg.rewards.left_hand_contact.weight = weight
         cfg.rewards.right_hand_contact.weight = weight
+    for name, env_var in (
+        ("action_rate_l2", "MOTRIX_SBTO005_ACTION_RATE_WEIGHT"),
+        ("joint_acceleration", "MOTRIX_SBTO005_JOINT_ACCELERATION_WEIGHT"),
+    ):
+        if env_var in os.environ:
+            weight = float(os.environ[env_var])
+            if not isfinite(weight) or weight > 0:
+                raise ValueError(f"{env_var} must be finite and nonpositive.")
+            getattr(cfg.rewards, name).weight = weight
+    profile = os.environ.get("MOTRIX_SBTO005_DYNAMICS_EXPERIMENT", "off")
+    if profile not in ("off", "dynamics", "speed", "combined"):
+        raise ValueError("MOTRIX_SBTO005_DYNAMICS_EXPERIMENT must be off/dynamics/speed/combined")
+    cfg.dynamics.enabled = profile in ("dynamics", "combined")
+    if cfg.dynamics.enabled:
+        cfg.actions.joint_position.action_delay_steps = cfg.dynamics.delay_steps
+    if profile in ("speed", "combined"):
+        cfg.rewards.bending_joint_speed.weight = -0.25
+        cfg.rewards.torso_pitch_speed.weight = -0.25
     box_reset = cfg.sim_reset.object_state
+    if "MOTRIX_SBTO005_BOX_Y_DR" in os.environ:
+        bounds = tuple(float(value) for value in os.environ["MOTRIX_SBTO005_BOX_Y_DR"].split(","))
+        if len(bounds) != 2 or not all(isfinite(value) for value in bounds) or bounds[0] > bounds[1]:
+            raise ValueError("MOTRIX_SBTO005_BOX_Y_DR must be finite ordered low,high bounds in meters.")
+        box_reset.initial_y_range = bounds
     box_reset.initial_xy_noise = _box_reset_half_range(BOX_XY_DR_ENV_VAR, "meters")
     box_reset.initial_yaw_noise = radians(_box_reset_half_range(BOX_YAW_DR_ENV_VAR, "degrees"))
-    if box_reset.initial_xy_noise or box_reset.initial_yaw_noise:
+    if box_reset.initial_xy_noise or box_reset.initial_yaw_noise or box_reset.initial_y_range:
         # Mix full approaches into training while keeping reference initialization later in the clip.
         cfg.commands.motion.start_at_timestep_zero_prob = 0.5
     cfg.scene.objs = TeacherSceneObjsCfg(robot=cfg.scene.objs.robot)
@@ -388,11 +430,31 @@ class Sbto005TeacherEnv(ManagerEnv):
         self._clip_truncated = torch.zeros(num_envs, dtype=torch.bool)
         self._time_truncated = torch.zeros(num_envs, dtype=torch.bool)
         self._hand_contact_weights: tuple[torch.Tensor, ...] = ()
+        self._training_iteration = 0
         self._previous_joint_velocity = self._reward_terms["joint_acceleration"].args[0]
         self._pd_effort_squared = self._reward_terms["joint_torque"].args[0]
         joint_names = self.model.bodies["robot"].joint_names
         self._actuator_joint_indices = [joint_names.index(spec.target_name) for spec in self.model.actuators]
         self._force_limits = torch.tensor([spec.force_range for spec in self.model.actuators], dtype=torch.float32).T
+        count = len(self.model.actuators)
+        self._effective_kp = self.model.others["actuator_kp"].expand(num_envs, count).clone()
+        self._effective_kd = self.model.others["actuator_kd"].expand(num_envs, count).clone()
+        self._delay_hold_target = torch.zeros(num_envs, count)
+        self._delay_warmup = torch.zeros(num_envs, dtype=torch.long)
+        self._dynamics_samples = torch.ones(num_envs, count, 4)
+        self._dynamics_metric_values = torch.ones(num_envs, 4)
+        self._dynamics_generator = torch.Generator().manual_seed(self._build_seed + 0xD12)
+        self._dynamics_writes = (
+            self.sim.compile_writes(
+                {
+                    "kp": ActuatorKpWrite(tuple(a.name for a in self.model.actuators)),
+                    "kd": ActuatorDampingWrite(tuple(a.name for a in self.model.actuators)),
+                },
+                reset=False,
+            )
+            if cfg.dynamics.enabled
+            else None
+        )
 
     def _sample_domain(self):
         dr = self.cfg.randomization
@@ -438,11 +500,14 @@ class Sbto005TeacherEnv(ManagerEnv):
         names = ("left_hand_contact", "right_hand_contact")
         indices = {term.name: term.index for term in self.manager_layout.rewards}
         self._hand_contact_weights = tuple(program.reward_weights[indices[name]] for name in names)
+        self.set_training_iteration(self._training_iteration)
         return program
 
     def set_training_iteration(self, iteration: int) -> None:
+        # The trainer sets the iteration before init_state compiles the reward kernel.
+        self._training_iteration = iteration
         curriculum = self.cfg.hand_contact_curriculum
-        if curriculum is None:
+        if curriculum is None or not self._hand_contact_weights:
             return
         progress = (iteration - curriculum.start_iteration) / (curriculum.end_iteration - curriculum.start_iteration)
         progress = min(max(progress, 0.0), 1.0)
@@ -457,6 +522,10 @@ class Sbto005TeacherEnv(ManagerEnv):
             episode_clip_end=self._clip_truncated,
             episode_timeout=self._time_truncated,
         )
+        if self._dynamics_writes is not None:
+            metrics["action_delay_steps"] = self.action_terms["joint_position"].state.delay_steps
+            for index, name in enumerate(("kp_scale", "kd_scale", "motor_strength", "extra_damping_fraction")):
+                metrics[name] = self._dynamics_metric_values[:, index]
         if self._hand_contact_weights:
             metrics["hand_contact_weight"] = self._hand_contact_weights[0]
         return metrics
@@ -470,13 +539,43 @@ class Sbto005TeacherEnv(ManagerEnv):
         self._episode_start_frame[episode_ids] = self.command_terms["motion"].steps[episode_ids, 0]
         if self._domain_writes is not None:
             self._domain_writes.execute(env_ids)
+        self._reset_dynamics(episode_ids, env_ids)
+
+    def _reset_dynamics(self, episode_ids: torch.Tensor, all_ids: torch.Tensor) -> None:
+        if self._dynamics_writes is None:
+            return
+        dr = self.cfg.dynamics
+        count = len(self.model.actuators)
+        samples = torch.empty(episode_ids.numel(), count, 4)
+        for index, bounds in enumerate((dr.kp_scale, dr.kd_scale, dr.strength_scale, dr.extra_damping_fraction)):
+            samples[:, :, index].uniform_(*bounds, generator=self._dynamics_generator)
+        self._dynamics_samples[episode_ids] = samples
+        self._dynamics_metric_values[episode_ids] = samples.mean(dim=1)
+        kp, kd = effective_gains(
+            self.model.others["actuator_kp"], self.model.others["actuator_kd"], *samples.unbind(dim=-1)
+        )
+        self._effective_kp[episode_ids] = kp
+        self._effective_kd[episode_ids] = kd
+        self._dynamics_writes.buffer("kp")[:] = self._effective_kp
+        self._dynamics_writes.buffer("kd")[:] = self._effective_kd
+        self._dynamics_writes.execute(all_ids)
+        self._delay_hold_target[episode_ids] = self.sim_data["robot_dof_pos"][episode_ids][
+            :, self._actuator_joint_indices
+        ]
+        self._delay_warmup[episode_ids] = self.action_terms["joint_position"].state.delay_steps[episode_ids]
 
     def physics_step(self) -> None:
         self._previous_joint_velocity.copy_(self.sim_data["robot_dof_vel"])
         indices = self._actuator_joint_indices
         target = self._action_writes.buffer("joint_position")
-        kp = self.model.others["actuator_kp"]
-        kd = self.model.others["actuator_kd"]
+        if self._dynamics_writes is not None:
+            warming = self._delay_warmup > 0
+            target[warming] = self._delay_hold_target[warming]
+            if warming.any():
+                self._action_writes.execute()
+            self._delay_warmup.sub_(1).clamp_min_(0)
+        kp = self._effective_kp
+        kd = self._effective_kd
         effort = (
             kp * (target - self.sim_data["robot_dof_pos"][:, indices]) - kd * self._previous_joint_velocity[:, indices]
         )

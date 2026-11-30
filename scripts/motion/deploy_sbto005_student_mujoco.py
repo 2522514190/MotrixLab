@@ -37,20 +37,57 @@ TASK = "g1-29dof-wbt-largebox-sbto005-student"
 MUJOCO_HEAD_GROUP = 5
 
 
-def open_actor(bundle: Path) -> ort.InferenceSession:
+class StatefulActor:
+    """ONNX adapter used by MuJoCo evaluators; each episode must call reset()."""
+
+    def __init__(self, session):
+        self.session = session
+        self.recurrent = any(i.name == "h_in" for i in session.get_inputs())
+        self.reset()
+
+    def reset(self):
+        self.h = np.zeros((1, 1, 256), np.float32)
+
+    def run(self, outputs, inputs):
+        if not self.recurrent:
+            return self.session.run(outputs, inputs)
+        action, hidden = self.session.run(
+            ["action", "h_out"], {"obs_prop": inputs["state"], "depth": inputs["depth"], "h_in": self.h}
+        )
+        if not np.isfinite(action).all() or not np.isfinite(hidden).all():
+            self.reset()
+            raise RuntimeError("Non-finite recurrent policy output")
+        self.h = hidden
+        return [action]
+
+
+def open_actor(bundle: Path):
     options = ort.SessionOptions()
-    options.intra_op_num_threads = 1
-    options.inter_op_num_threads = 1
-    return ort.InferenceSession(str(bundle / "policy.onnx"), sess_options=options, providers=["CPUExecutionProvider"])
+    options.intra_op_num_threads = options.inter_op_num_threads = 1
+    return StatefulActor(ort.InferenceSession(str(bundle / "policy.onnx"), options, providers=["CPUExecutionProvider"]))
 
 
 def export_bundle(checkpoint: Path, motion: Path, bundle: Path) -> None:
     if bundle.exists():
         raise FileExistsError(f"Choose a new deployment bundle directory: {bundle}")
-    os.environ[MOTION_ENV_VAR] = str(motion.resolve())
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    recurrent = saved.get("architecture") == "sbto005_cnn_gru_v1"
+    if recurrent:
+        from motrix_envs.locomotion.wbt.g1.sbto005_distill.recurrent_policy import from_checkpoint
+        from motrix_envs.locomotion.wbt.g1.sbto005_distill.recurrent_training import isolate_baseline
+
+        if hashlib.sha256(motion.read_bytes()).hexdigest() != saved["motion_sha256"]:
+            raise ValueError("GRU export requires the same reference motion used for distillation.")
+        isolate_baseline(motion)
+    else:
+        os.environ[MOTION_ENV_VAR] = str(motion.resolve())
     env = make_env(1, 1001, evaluation=True, perturbations=False, box_xy=0.0, box_yaw=0.0)
-    actor = Student(torch.from_numpy(env.action_space.low), torch.from_numpy(env.action_space.high)).eval()
-    weights = torch.load(checkpoint, map_location="cpu", weights_only=True)["student"]
+    actor = (
+        from_checkpoint(saved)
+        if recurrent
+        else Student(torch.from_numpy(env.action_space.low), torch.from_numpy(env.action_space.high))
+    ).eval()
+    weights = saved["student"]
     torch.testing.assert_close(weights["center"], actor.center, rtol=0, atol=1e-6)
     torch.testing.assert_close(weights["half_range"], actor.half_range, rtol=0, atol=1e-6)
     actor.load_state_dict(weights)
@@ -119,16 +156,35 @@ def export_bundle(checkpoint: Path, motion: Path, bundle: Path) -> None:
             hold_probability=depth_noise.HOLD_PROB,
         ),
     )
+    if recurrent:
+        config["depth_noise"].update(
+            max_lag=3,
+            hold_probability=0.1,
+            refresh_steps=[1, 2],
+            camera_rpy_deg=[0.0, 0.0, 0.0],
+            camera_translation_m=0.0,
+            near_hole_probability=0.3,
+            near_hole_bottom_fraction=0.4,
+            near_hole_depth_m=0.35,
+        )
+        config.update(
+            architecture=saved["architecture"],
+            depth_pipeline="gru_v1",
+            initial_visibility_filter=False,
+            initial_occlusion_resampling=False,
+            inputs={"obs_prop": [1, STATE_SIZE], "depth": [1, 1, camera.HEIGHT, camera.WIDTH], "h_in": [1, 1, 256]},
+            outputs={"action": [1, ACTION_SIZE], "h_out": [1, 1, 256]},
+        )
     config["observation_noise"] = {k: v for k, v in config["observation_noise"].items() if k in STATE_TERMS}
     bundle.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=bundle.parent, prefix=f".{bundle.name}-") as directory:
         staging = Path(directory)
         torch.onnx.export(
             actor,
-            (motrix_state, motrix_depth),
+            (motrix_state, motrix_depth, torch.zeros(1, 1, 256)) if recurrent else (motrix_state, motrix_depth),
             str(staging / "policy.onnx"),
-            input_names=["state", "depth"],
-            output_names=["actions"],
+            input_names=["obs_prop", "depth", "h_in"] if recurrent else ["state", "depth"],
+            output_names=["action", "h_out"] if recurrent else ["actions"],
             opset_version=17,
             dynamo=False,
         )
@@ -154,10 +210,37 @@ def export_bundle(checkpoint: Path, motion: Path, bundle: Path) -> None:
             )
         with torch.inference_mode():
             for state_input, depth_input in inputs:
-                expected = actor(state_input, depth_input).numpy()
+                if recurrent:
+                    expected, _ = actor(state_input, depth_input, torch.from_numpy(session.h.copy()))
+                    expected = expected.numpy()
+                else:
+                    expected = actor(state_input, depth_input).numpy()
                 actual = session.run(["actions"], {"state": state_input.numpy(), "depth": depth_input.numpy()})[0]
                 np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
                 errors.append(float(np.abs(expected - actual).max()))
+        hidden_errors = []
+        if recurrent:
+            scripted = torch.jit.script(actor)
+            scripted.save(str(staging / "policy.ts"))
+            hidden = torch.randn(1, 1, 256, generator=generator)
+            session.reset()
+            session.h = hidden.numpy().copy()
+            for frame in range(495):
+                if frame in (71, 193, 410):
+                    hidden.zero_()
+                    session.reset()
+                state_input = torch.randn(1, STATE_SIZE, generator=generator)
+                depth_input = torch.rand(1, 1, camera.HEIGHT, camera.WIDTH, generator=generator)
+                with torch.no_grad():
+                    expected, hidden = actor(state_input, depth_input, hidden)
+                    scripted_action, scripted_h = scripted(state_input, depth_input, torch.from_numpy(session.h.copy()))
+                actual = session.run(["actions"], {"state": state_input.numpy(), "depth": depth_input.numpy()})[0]
+                np.testing.assert_allclose(actual, expected.numpy(), atol=1e-5, rtol=0)
+                np.testing.assert_allclose(session.h, hidden.numpy(), atol=1e-5, rtol=0)
+                np.testing.assert_allclose(scripted_action.numpy(), expected.numpy(), atol=1e-5, rtol=0)
+                np.testing.assert_allclose(scripted_h.numpy(), hidden.numpy(), atol=1e-5, rtol=0)
+                errors.append(float(np.abs(actual - expected.numpy()).max()))
+                hidden_errors.append(float(np.abs(session.h - hidden.numpy()).max()))
         delta = (mujoco_depth - motrix_depth).abs().numpy() * camera.FAR
         config["parity"] = {
             "matched_frame0_max_state_abs_error": float(np.abs(state - motrix_state.numpy()).max()),
@@ -165,6 +248,10 @@ def export_bundle(checkpoint: Path, motion: Path, bundle: Path) -> None:
             "frame0_depth_median_abs_error_m": float(np.median(delta)),
             "frame0_depth_mean_abs_error_m": float(np.mean(delta)),
         }
+        if recurrent:
+            config["parity"].update(
+                onnx_max_hidden_abs_error=max(hidden_errors), recurrent_steps=495, recurrent_resets=[71, 193, 410]
+            )
         (staging / "deployment.json").write_text(json.dumps(config, indent=2) + "\n")
         staging.rename(bundle)
     print(json.dumps(config["parity"]), flush=True)
@@ -193,14 +280,28 @@ class StudentPlayback(TeacherPlayback):
         self.fresh = torch.arange(1)
         self.box_mask = self.reset_box_pose(seed)
         self.domain_sample["clean_initial_box_pixels"] = int(self.box_mask.sum())
+        self.recurrent_depth = None
+        self.depth_age = None
+        if config.get("depth_pipeline") == "gru_v1":
+            from motrix_envs.locomotion.wbt.g1.sbto005_distill.recurrent_depth import RecurrentDepth
 
-    def raw_depth(self) -> tuple[torch.Tensor, torch.Tensor]:
+            self.recurrent_depth = RecurrentDepth(1, torch.device("cpu"), seed + 89471)
+
+    def raw_depth(self, pose=None) -> tuple[torch.Tensor, torch.Tensor]:
         lens = self.config["camera"]
-        directions = np.ascontiguousarray(self.rays @ self.data.site_xmat[self.site].reshape(3, 3).T)
+        if pose is None:
+            position = self.data.site_xpos[self.site]
+            rotation = self.data.site_xmat[self.site].reshape(3, 3)
+        else:
+            from motrix_env_core.math.quaternion import to_matrix
+
+            position = pose[:3]
+            rotation = to_matrix(pose[3:])
+        directions = np.ascontiguousarray(self.rays @ rotation.T)
         mj.mj_multiRay(
             self.model,
             self.data,
-            self.data.site_xpos[self.site],
+            position,
             directions.ravel(),
             self.geom_group,
             True,
@@ -219,6 +320,8 @@ class StudentPlayback(TeacherPlayback):
 
     def reset_box_pose(self, seed: int) -> torch.Tensor:
         condition = self.config.get("paired_box_condition")
+        if condition is None and self.config.get("initial_visibility_filter") is False:
+            condition = "randomized"
         if not self.dr or condition == "fixed":
             return self.raw_depth()[1]
         pose = self.data.qpos[self.box_qpos : self.box_qpos + 7]
@@ -265,10 +368,24 @@ class StudentPlayback(TeacherPlayback):
         )[None]
 
     def depth(self, frame: int) -> np.ndarray:
+        if self.recurrent_depth is not None:
+            from types import SimpleNamespace
+
+            raw, _ = self.raw_depth()
+            proxy = SimpleNamespace(sim_data={camera.DEPTH: raw})
+            fresh = self.fresh if frame == 0 else self.fresh[:0]
+            strength = self.config["depth_noise"]["strength"] if self.dr else 0.0
+            image, age = self.recurrent_depth.observe(proxy, fresh, strength)
+            self.depth_age = int(age[0]) * 0.02
+            return image.float().numpy()
         raw, _ = self.raw_depth()
         fresh = self.fresh if frame == 0 else self.fresh[:0]
         strength = self.config["depth_noise"]["strength"] if self.dr else 0.0
-        mask = None if self.config.get("paired_box_condition") else self.box_mask
+        mask = (
+            None
+            if self.config.get("paired_box_condition") or self.config.get("initial_visibility_filter") is False
+            else self.box_mask
+        )
         return self.depth_noise.frame(raw, fresh, mask, strength).float().numpy()
 
 
@@ -315,6 +432,7 @@ def play_bundle(
     results = []
     for trial_seed in range(seed, seed + trials):
         sim = StudentPlayback(bundle, config, motion, dr, trial_seed)
+        session.reset()
         positions, speed = [], []
         first_image = None
         try:
@@ -324,11 +442,7 @@ def play_bundle(
             for frame in range(len(reference)):
                 depth = sim.depth(frame)
                 if frame == 0:
-                    first_image = (
-                        int(((torch.from_numpy(depth) < 1) & sim.box_mask).sum())
-                        if box_condition
-                        else int(sim.depth_noise.first_box_pixels[0])
-                    )
+                    first_image = int(((torch.from_numpy(depth) < 1) & sim.box_mask).sum())
                 action = session.run(["actions"], {"state": sim.observation(frame), "depth": depth})[0][0]
                 sim.step(action)
                 positions.append(sim.data.xpos[sim.box].copy())
@@ -343,6 +457,7 @@ def play_bundle(
                 if failures:
                     break
         finally:
+            session.reset()
             if gui is not None:
                 gui.close()
         completed = len(positions) == len(reference) and not failures

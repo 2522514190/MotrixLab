@@ -171,6 +171,14 @@ class SimBackend(abc.ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} does not provide rendering")
 
+    def create_depth_snapshot(self, sensor_name: str):
+        """Create an isolated depth sampler exposing capture(world_poses, env_ids=None).
+
+        Capture uses the live geometry poses, with explicit xyz/xyzw camera
+        poses, and must never step or reset the physical simulation.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not provide depth snapshots")
+
     def sample_terrain_height(self, geom_name: str, env_ids: torch.Tensor, xy: torch.Tensor) -> torch.Tensor:
         """Sample terrain height at ``(rows, ..., 2)`` query points for selected rows.
 
