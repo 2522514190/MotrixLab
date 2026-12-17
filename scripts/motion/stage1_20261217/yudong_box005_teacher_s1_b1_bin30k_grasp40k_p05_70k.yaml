@@ -1,0 +1,66 @@
+# The environment supplies 96 CPUs. MotrixLabFlow overrides GPUs via stages.train.gpu_count.
+name: yudong_box005_teacher_s1_b1_bin30k_grasp40k_p05_70k
+description: SBTO005 Stage 1 b1-bin30k-grasp40k-p05-70k, 96 CPUs and 1 GPU
+environment: volcano-yudong-box-teacher-dual
+tenant: locomotion
+results: s3
+git:
+  remote: https://github.com/2522514190/MotrixLab.git
+  token: ${GITHUB_TOKEN:-}
+  lfs: true
+  repo_dir: /opt/motrixlab-src
+s3:
+  endpoint_url: http://vla.minio.mp:9000
+  bucket: motrixlab
+  key_prefix: yudong/box-carry-sbto005/teacher/stage1-20261217/b1-bin30k-grasp40k-p05-70k
+  region: ap-east-1
+stages:
+  train:
+    adapter: motrixlab
+    params:
+      branches:
+        - codex/sbto005-teacher-stage1-20261217
+      task: g1-29dof-wbt-largebox-sbto005-teacher/motrix.fastsac
+      train_backend: torch
+      num_envs: 2048
+      seed: 2
+      render: false
+      play: false
+      logging_backend: tensorboard
+      logging_interval: 100
+      checkpoint_interval: 1000
+      max_iterations: 70000
+      resume: null
+      extra_overrides:
+        - algo.agent.actor_learning_rate=0.0003
+        - algo.agent.critic_learning_rate=0.0003
+        - algo.agent.alpha_learning_rate=0.0003
+      extra_env:
+        GIT_CONFIG_COUNT: "1"
+        GIT_CONFIG_KEY_0: url.https://github.com/2522514190/MotrixLab.git.insteadOf
+        GIT_CONFIG_VALUE_0: https://github.com/Motphys/MotrixLab.git
+        MOTRIX_SBTO005_MOTION: /data/jfs/yudong/box-carry/sbto005/v050/sub3_realbox_motrix_g1_sbto_hand_weight_6.npz
+        MOTRIX_SBTO005_HAND_CONTACT_REWARD: binary_to_grasp
+        MOTRIX_SBTO005_HAND_CONTACT_WEIGHT: "5"
+        MOTRIX_SBTO005_BOX_XY_DR: "0"
+        MOTRIX_TORCH_COMPILE_THREADS: "8"
+        MOTRIX_SBTO005_BOX_YAW_DR_DEG: "0"
+        MOTRIX_SBTO005_START_FRAME_ZERO_PROB: "0.5"
+        MOTRIX_SBTO005_HAND_CONTACT_SWITCH_ITER: "30000"
+      pre_commands:
+        - printf "%s  %s\n" 548200e213773c0dd7e2e60f05a24d42aa2c4886b7bc4b15181728c7b87dd6a7 "$MOTRIX_SBTO005_MOTION" | sha256sum --check --strict
+        - grep "^Cpus_allowed_list:" /proc/self/status
+        - for cpulist in /sys/devices/system/node/node*/cpulist; do printf "%s " "$cpulist"; cat "$cpulist"; done
+        - nvidia-smi topo -m || true
+        - env | grep -E "^MOTRIX_SBTO005_(START_FRAME_ZERO_PROB|HAND_CONTACT_REWARD|HAND_CONTACT_SWITCH_ITER|HAND_CONTACT_WEIGHT|BOX_XY_DR|BOX_YAW_DR_DEG)="
+          | sort
+      train_entry:
+        - mxlab
+        - train
+      uv_sync_extras:
+        - cuda
+        - rslrl
+      workdir: /tmp/motrixlab-run
+      runs_root: /data/jfs/yudong/box-carry/sbto005/v050/runs/teacher/stage1-20261217/b1-bin30k-grasp40k-p05-70k
+    gpu_count: 1
+    num_nodes: 1
