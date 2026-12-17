@@ -105,3 +105,44 @@ def test_binary_points():
     points[:, 0, 7] = 0.1
     ctx = SimpleNamespace(commands={"motion": motion}, sim={"hand_box_contact_points": points})
     assert hand_grasp_reward(ctx, 0, 0.5, "binary").tolist() == [0, 1, 0, 0]
+
+
+@pytest.mark.parametrize(
+    ("duration", "fraction", "expected"),
+    [
+        ("20000", "1", [0, 0, 1.25, 2.5, 3.75, 5, 5]),
+        ("0", "0.6", [0, 3, 3, 3, 3, 3, 3]),
+    ],
+)
+def test_resumed_hand_contact_mix(monkeypatch, duration, fraction, expected):
+    monkeypatch.setenv(teacher.HAND_CONTACT_REWARD_ENV_VAR, "binary_to_grasp")
+    monkeypatch.setenv(teacher.HAND_CONTACT_SWITCH_ITER_ENV_VAR, "70000")
+    monkeypatch.setenv(teacher.HAND_CONTACT_BLEND_ITERS_ENV_VAR, duration)
+    monkeypatch.setenv(teacher.HAND_CONTACT_GRASP_FRACTION_ENV_VAR, fraction)
+    env = object.__new__(teacher.Sbto005TeacherEnv)
+    env._cfg = teacher.make_sbto005_teacher_cfg()
+    weights = torch.zeros(4)
+    env._hand_contact_binary_weights = tuple(weights[:2])
+    env._hand_contact_weights = tuple(weights[2:])
+    for step, grasp in zip([69999, 70000, 75000, 80000, 85000, 90000, 100000], expected, strict=True):
+        env.set_training_iteration(step)
+        assert weights.tolist() == [5 - grasp, 5 - grasp, grasp, grasp]
+    env._cfg = env.cfg.for_play()
+    env.set_training_iteration(0)
+    assert weights.tolist() == [5 - expected[-1]] * 2 + [expected[-1]] * 2
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        (teacher.HAND_CONTACT_BLEND_ITERS_ENV_VAR, "-1"),
+        (teacher.HAND_CONTACT_GRASP_FRACTION_ENV_VAR, "nan"),
+        (teacher.HAND_CONTACT_GRASP_FRACTION_ENV_VAR, "1.1"),
+    ],
+)
+def test_invalid_mix(monkeypatch, name, value):
+    monkeypatch.setenv(teacher.HAND_CONTACT_REWARD_ENV_VAR, "binary_to_grasp")
+    monkeypatch.setenv(teacher.HAND_CONTACT_SWITCH_ITER_ENV_VAR, "70000")
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        teacher.make_sbto005_teacher_cfg()

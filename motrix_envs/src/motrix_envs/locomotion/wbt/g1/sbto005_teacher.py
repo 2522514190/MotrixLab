@@ -94,6 +94,8 @@ PLAY_PERTURBATIONS_ENV_VAR = "MOTRIX_SBTO005_PLAY_PERTURBATIONS"
 HAND_CONTACT_CURRICULUM_ENV_VAR = "MOTRIX_SBTO005_HAND_CONTACT_CURRICULUM"
 HAND_CONTACT_WEIGHT_ENV_VAR = "MOTRIX_SBTO005_HAND_CONTACT_WEIGHT"
 HAND_CONTACT_REWARD_ENV_VAR = "MOTRIX_SBTO005_HAND_CONTACT_REWARD"
+HAND_CONTACT_BLEND_ITERS_ENV_VAR = "MOTRIX_SBTO005_HAND_CONTACT_BLEND_ITERS"
+HAND_CONTACT_GRASP_FRACTION_ENV_VAR = "MOTRIX_SBTO005_HAND_CONTACT_GRASP_FRACTION"
 START_FRAME_ZERO_PROB_ENV_VAR = "MOTRIX_SBTO005_START_FRAME_ZERO_PROB"
 HAND_CONTACT_SWITCH_ITER_ENV_VAR = "MOTRIX_SBTO005_HAND_CONTACT_SWITCH_ITER"
 BOX_XY_DR_ENV_VAR = "MOTRIX_SBTO005_BOX_XY_DR"
@@ -267,6 +269,8 @@ class Sbto005TeacherCfg(G1WbtEnvCfg):
     dynamics: TeacherDynamicsCfg = TeacherDynamicsCfg()
     hand_contact_curriculum: HandContactCurriculumCfg | None = None
     hand_contact_switch_iteration: int | None = None
+    hand_contact_blend_iters: int = 0
+    hand_contact_grasp_fraction: float = 1.0
 
     def for_play(self) -> "Sbto005TeacherCfg":
         perturbations = os.environ.get(PLAY_PERTURBATIONS_ENV_VAR, "0")
@@ -279,6 +283,7 @@ class Sbto005TeacherCfg(G1WbtEnvCfg):
         if cfg.hand_contact_switch_iteration is not None:
             # Evaluate the final grasp objective even without a trainer iteration.
             cfg.hand_contact_switch_iteration = 0
+            cfg.hand_contact_blend_iters = 0
         if perturbations == "1":
             cfg.sim_reset = deepcopy(self.sim_reset)
             return cfg
@@ -349,6 +354,8 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
     fixed_weight = os.environ.get(HAND_CONTACT_WEIGHT_ENV_VAR)
     contact_reward = os.environ.get(HAND_CONTACT_REWARD_ENV_VAR, "binary")
     switch = None
+    blend_iters = 0
+    grasp_fraction = 1.0
     if contact_reward == "binary_to_grasp":
         if HAND_CONTACT_CURRICULUM_ENV_VAR in os.environ:
             raise ValueError(f"{HAND_CONTACT_CURRICULUM_ENV_VAR} is incompatible with binary_to_grasp.")
@@ -356,6 +363,17 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
         if not value.isdecimal():
             raise ValueError(f"{HAND_CONTACT_SWITCH_ITER_ENV_VAR} must be a nonnegative integer.")
         switch = int(value)
+        duration = os.environ.get(HAND_CONTACT_BLEND_ITERS_ENV_VAR, "0")
+        if not duration.isdecimal():
+            raise ValueError(f"{HAND_CONTACT_BLEND_ITERS_ENV_VAR} must be a nonnegative integer.")
+        blend_iters = int(duration)
+        message = f"{HAND_CONTACT_GRASP_FRACTION_ENV_VAR} must be a finite fraction in [0, 1]."
+        try:
+            grasp_fraction = float(os.environ.get(HAND_CONTACT_GRASP_FRACTION_ENV_VAR, "1"))
+        except ValueError as exc:
+            raise ValueError(message) from exc
+        if not isfinite(grasp_fraction) or not 0 <= grasp_fraction <= 1:
+            raise ValueError(message)
         rewards = TeacherBinaryToGraspRewardsCfg()
     elif contact_reward == "split":
         rewards = TeacherSplitRewardsCfg()
@@ -367,6 +385,8 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
         motion_files=(str(_motion_path()),),
         rewards=rewards,
         hand_contact_switch_iteration=switch,
+        hand_contact_blend_iters=blend_iters,
+        hand_contact_grasp_fraction=grasp_fraction,
         hand_contact_curriculum=_hand_contact_curriculum() if fixed_weight is None else None,
     )
     if fixed_weight is not None:
@@ -557,15 +577,18 @@ class Sbto005TeacherEnv(ManagerEnv):
             return
         switch = self.cfg.hand_contact_switch_iteration
         if switch is not None:
-            use_grasp = iteration >= switch
+            duration = self.cfg.hand_contact_blend_iters
+            progress = min(max((iteration - switch) / duration, 0.0), 1.0) if duration else float(iteration >= switch)
+            fraction = progress * self.cfg.hand_contact_grasp_fraction
             for binary, grasp, term in zip(
                 self._hand_contact_binary_weights,
                 self._hand_contact_weights,
                 (self.cfg.rewards.left_hand_contact, self.cfg.rewards.right_hand_contact),
                 strict=True,
             ):
-                binary.fill_(0.0 if use_grasp else term.weight)
-                grasp.fill_(term.weight if use_grasp else 0.0)
+                grasp_weight = term.weight * fraction
+                binary.fill_(term.weight - grasp_weight)
+                grasp.fill_(grasp_weight)
             return
         curriculum = self.cfg.hand_contact_curriculum
         if curriculum is None:
