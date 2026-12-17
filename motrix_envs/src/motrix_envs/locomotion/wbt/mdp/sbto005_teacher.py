@@ -188,6 +188,9 @@ def hand_grasp_reward(ctx: ManagerContext, hand: int, box_height: float, compone
     normal_force = torch.where(valid, points[..., 0].clamp_min(0.0), 0.0)
     total_force = normal_force.sum(dim=-1)
 
+    if component == "binary":
+        return (reference & (total_force > 1.0)).to(dtype=torch.float32)
+
     force_score = ((total_force - 2.0) / 13.0).clamp(0.0, 1.0)
     force_score *= torch.exp(-0.1 * (total_force - 20.0).clamp_min(0.0))
     if component == "force":
@@ -208,7 +211,7 @@ def hand_grasp_reward(ctx: ManagerContext, hand: int, box_height: float, compone
 class HandContactRewardCfg(RewardTermCfg):
     hand: int
     box_height: float | None = None
-    component: Literal["product", "force", "height"] = "product"
+    component: Literal["product", "force", "height", "binary"] = "product"
 
     def __call__(self, ctx: BuildContext) -> RewardTerm:
         if self.box_height is not None:

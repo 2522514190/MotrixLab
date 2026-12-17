@@ -94,6 +94,8 @@ PLAY_PERTURBATIONS_ENV_VAR = "MOTRIX_SBTO005_PLAY_PERTURBATIONS"
 HAND_CONTACT_CURRICULUM_ENV_VAR = "MOTRIX_SBTO005_HAND_CONTACT_CURRICULUM"
 HAND_CONTACT_WEIGHT_ENV_VAR = "MOTRIX_SBTO005_HAND_CONTACT_WEIGHT"
 HAND_CONTACT_REWARD_ENV_VAR = "MOTRIX_SBTO005_HAND_CONTACT_REWARD"
+START_FRAME_ZERO_PROB_ENV_VAR = "MOTRIX_SBTO005_START_FRAME_ZERO_PROB"
+HAND_CONTACT_SWITCH_ITER_ENV_VAR = "MOTRIX_SBTO005_HAND_CONTACT_SWITCH_ITER"
 BOX_XY_DR_ENV_VAR = "MOTRIX_SBTO005_BOX_XY_DR"
 BOX_YAW_DR_ENV_VAR = "MOTRIX_SBTO005_BOX_YAW_DR_DEG"
 CLIP_FRAMES = 495
@@ -140,6 +142,16 @@ class TeacherRewardsCfg(RewardsCfg):
     right_hand_contact: HandContactRewardCfg = HandContactRewardCfg(weight=5.0, hand=1)
     joint_acceleration: JointAccelerationSquaredCfg = JointAccelerationSquaredCfg(weight=-2.5e-7)
     joint_torque: JointTorqueSquaredCfg = JointTorqueSquaredCfg(weight=-1e-5)
+
+
+@configclass
+class TeacherBinaryToGraspRewardsCfg(TeacherRewardsCfg):
+    left_hand_contact_binary: HandContactRewardCfg = HandContactRewardCfg(
+        weight=5.0, hand=0, box_height=2 * BOX_HALF_EXTENTS[2], component="binary"
+    )
+    right_hand_contact_binary: HandContactRewardCfg = HandContactRewardCfg(
+        weight=5.0, hand=1, box_height=2 * BOX_HALF_EXTENTS[2], component="binary"
+    )
 
 
 @configclass
@@ -254,6 +266,7 @@ class Sbto005TeacherCfg(G1WbtEnvCfg):
     randomization: TeacherRandomizationCfg = TeacherRandomizationCfg()
     dynamics: TeacherDynamicsCfg = TeacherDynamicsCfg()
     hand_contact_curriculum: HandContactCurriculumCfg | None = None
+    hand_contact_switch_iteration: int | None = None
 
     def for_play(self) -> "Sbto005TeacherCfg":
         perturbations = os.environ.get(PLAY_PERTURBATIONS_ENV_VAR, "0")
@@ -263,6 +276,9 @@ class Sbto005TeacherCfg(G1WbtEnvCfg):
         cfg.commands.motion.sequential_clips = False
         cfg.commands.motion.hold_at_clip_end = True
         cfg.hand_contact_curriculum = None
+        if cfg.hand_contact_switch_iteration is not None:
+            # Evaluate the final grasp objective even without a trainer iteration.
+            cfg.hand_contact_switch_iteration = 0
         if perturbations == "1":
             cfg.sim_reset = deepcopy(self.sim_reset)
             return cfg
@@ -332,11 +348,25 @@ def _box_reset_half_range(env_var: str, unit: str) -> float:
 def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
     fixed_weight = os.environ.get(HAND_CONTACT_WEIGHT_ENV_VAR)
     contact_reward = os.environ.get(HAND_CONTACT_REWARD_ENV_VAR, "binary")
-    if contact_reward not in ("binary", "grasp", "split"):
-        raise ValueError(f"Expected {HAND_CONTACT_REWARD_ENV_VAR} to be 'binary', 'grasp', or 'split'.")
+    switch = None
+    if contact_reward == "binary_to_grasp":
+        if HAND_CONTACT_CURRICULUM_ENV_VAR in os.environ:
+            raise ValueError(f"{HAND_CONTACT_CURRICULUM_ENV_VAR} is incompatible with binary_to_grasp.")
+        value = os.environ.get(HAND_CONTACT_SWITCH_ITER_ENV_VAR, "")
+        if not value.isdecimal():
+            raise ValueError(f"{HAND_CONTACT_SWITCH_ITER_ENV_VAR} must be a nonnegative integer.")
+        switch = int(value)
+        rewards = TeacherBinaryToGraspRewardsCfg()
+    elif contact_reward == "split":
+        rewards = TeacherSplitRewardsCfg()
+    elif contact_reward in ("binary", "grasp"):
+        rewards = TeacherRewardsCfg()
+    else:
+        raise ValueError(f"{HAND_CONTACT_REWARD_ENV_VAR} must be binary, grasp, split or binary_to_grasp.")
     cfg = Sbto005TeacherCfg(
         motion_files=(str(_motion_path()),),
-        rewards=TeacherSplitRewardsCfg() if contact_reward == "split" else TeacherRewardsCfg(),
+        rewards=rewards,
+        hand_contact_switch_iteration=switch,
         hand_contact_curriculum=_hand_contact_curriculum() if fixed_weight is None else None,
     )
     if fixed_weight is not None:
@@ -349,6 +379,9 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
             raise ValueError(message)
         cfg.rewards.left_hand_contact.weight = weight
         cfg.rewards.right_hand_contact.weight = weight
+        if isinstance(rewards, TeacherBinaryToGraspRewardsCfg):
+            rewards.left_hand_contact_binary.weight = weight
+            rewards.right_hand_contact_binary.weight = weight
     for name, env_var in (
         ("action_rate_l2", "MOTRIX_SBTO005_ACTION_RATE_WEIGHT"),
         ("joint_acceleration", "MOTRIX_SBTO005_JOINT_ACCELERATION_WEIGHT"),
@@ -378,6 +411,15 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
     if box_reset.initial_xy_noise or box_reset.initial_yaw_noise or box_reset.initial_y_range:
         # Mix full approaches into training while keeping reference initialization later in the clip.
         cfg.commands.motion.start_at_timestep_zero_prob = 0.5
+    if START_FRAME_ZERO_PROB_ENV_VAR in os.environ:
+        message = f"{START_FRAME_ZERO_PROB_ENV_VAR} must be a finite probability in [0, 1]."
+        try:
+            prob = float(os.environ[START_FRAME_ZERO_PROB_ENV_VAR])
+        except ValueError as exc:
+            raise ValueError(message) from exc
+        if not isfinite(prob) or not 0.0 <= prob <= 1.0:
+            raise ValueError(message)
+        cfg.commands.motion.start_at_timestep_zero_prob = prob
     cfg.scene.objs = TeacherSceneObjsCfg(robot=cfg.scene.objs.robot)
     cfg.scene.sensors = TeacherSceneSensorsCfg()
     contact_query = "hand_box_contact_forces"
@@ -430,6 +472,7 @@ class Sbto005TeacherEnv(ManagerEnv):
         self._clip_truncated = torch.zeros(num_envs, dtype=torch.bool)
         self._time_truncated = torch.zeros(num_envs, dtype=torch.bool)
         self._hand_contact_weights: tuple[torch.Tensor, ...] = ()
+        self._hand_contact_binary_weights: tuple[torch.Tensor, ...] = ()
         self._training_iteration = 0
         self._previous_joint_velocity = self._reward_terms["joint_acceleration"].args[0]
         self._pd_effort_squared = self._reward_terms["joint_torque"].args[0]
@@ -500,14 +543,32 @@ class Sbto005TeacherEnv(ManagerEnv):
         names = ("left_hand_contact", "right_hand_contact")
         indices = {term.name: term.index for term in self.manager_layout.rewards}
         self._hand_contact_weights = tuple(program.reward_weights[indices[name]] for name in names)
+        if self.cfg.hand_contact_switch_iteration is not None:
+            self._hand_contact_binary_weights = tuple(
+                program.reward_weights[indices[f"{name}_binary"]] for name in names
+            )
         self.set_training_iteration(self._training_iteration)
         return program
 
     def set_training_iteration(self, iteration: int) -> None:
         # The trainer sets the iteration before init_state compiles the reward kernel.
         self._training_iteration = iteration
+        if not self._hand_contact_weights:
+            return
+        switch = self.cfg.hand_contact_switch_iteration
+        if switch is not None:
+            use_grasp = iteration >= switch
+            for binary, grasp, term in zip(
+                self._hand_contact_binary_weights,
+                self._hand_contact_weights,
+                (self.cfg.rewards.left_hand_contact, self.cfg.rewards.right_hand_contact),
+                strict=True,
+            ):
+                binary.fill_(0.0 if use_grasp else term.weight)
+                grasp.fill_(term.weight if use_grasp else 0.0)
+            return
         curriculum = self.cfg.hand_contact_curriculum
-        if curriculum is None or not self._hand_contact_weights:
+        if curriculum is None:
             return
         progress = (iteration - curriculum.start_iteration) / (curriculum.end_iteration - curriculum.start_iteration)
         progress = min(max(progress, 0.0), 1.0)
@@ -526,7 +587,10 @@ class Sbto005TeacherEnv(ManagerEnv):
             metrics["action_delay_steps"] = self.action_terms["joint_position"].state.delay_steps
             for index, name in enumerate(("kp_scale", "kd_scale", "motor_strength", "extra_damping_fraction")):
                 metrics[name] = self._dynamics_metric_values[:, index]
-        if self._hand_contact_weights:
+        if self._hand_contact_binary_weights:
+            metrics["hand_contact_binary_weight"] = self._hand_contact_binary_weights[0]
+            metrics["hand_contact_grasp_weight"] = self._hand_contact_weights[0]
+        elif self._hand_contact_weights:
             metrics["hand_contact_weight"] = self._hand_contact_weights[0]
         return metrics
 
