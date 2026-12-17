@@ -1,6 +1,6 @@
 name: yudong_box005_teacher_s1_a1_bin_w5_p05_80k
 description: SBTO005 Stage 1 a1-bin-w5-p05-80k, 96 CPUs and 1 GPU
-environment: volcano-wuhan-4090-7a23
+environment: volcano-wuhan-3090-7k62
 tenant: locomotion
 results: s3
 git:
