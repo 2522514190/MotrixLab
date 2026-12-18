@@ -377,10 +377,10 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
         rewards = TeacherBinaryToGraspRewardsCfg()
     elif contact_reward == "split":
         rewards = TeacherSplitRewardsCfg()
-    elif contact_reward in ("binary", "grasp"):
+    elif contact_reward in ("binary", "grasp", "hdmi"):
         rewards = TeacherRewardsCfg()
     else:
-        raise ValueError(f"{HAND_CONTACT_REWARD_ENV_VAR} must be binary, grasp, split or binary_to_grasp.")
+        raise ValueError(f"{HAND_CONTACT_REWARD_ENV_VAR} must be binary, grasp, split, hdmi or binary_to_grasp.")
     cfg = Sbto005TeacherCfg(
         motion_files=(str(_motion_path()),),
         rewards=rewards,
@@ -389,6 +389,9 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
         hand_contact_grasp_fraction=grasp_fraction,
         hand_contact_curriculum=_hand_contact_curriculum() if fixed_weight is None else None,
     )
+    if contact_reward == "hdmi" and fixed_weight is None:
+        cfg.rewards.left_hand_contact.weight = 2.0
+        cfg.rewards.right_hand_contact.weight = 2.0
     if fixed_weight is not None:
         message = f"{HAND_CONTACT_WEIGHT_ENV_VAR} must be a finite nonnegative weight."
         try:
@@ -454,9 +457,13 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
             sensor.num = 4
             sensor.data = [ContactReportField.found, ContactReportField.force, ContactReportField.pos]
             sensor.reduce = ContactSensorReduce.none
-            reward.box_height = 2 * BOX_HALF_EXTENTS[2]
-            if contact_reward == "split":
-                reward.component = "force"
+            if contact_reward == "hdmi":
+                reward.mode = "hdmi"
+                reward.box_half_extents = BOX_HALF_EXTENTS
+            else:
+                reward.box_height = 2 * BOX_HALF_EXTENTS[2]
+                if contact_reward == "split":
+                    reward.component = "force"
     cfg.scene.objs.floor.priority = 2
     cfg.actions.joint_position.safety_clip_fraction = 0.95
     cfg.queries.data.update(

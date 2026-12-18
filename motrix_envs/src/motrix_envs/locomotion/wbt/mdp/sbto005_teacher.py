@@ -3,6 +3,7 @@
 
 """Batched object observations, reset and rewards for the SBTO 005 teacher."""
 
+from dataclasses import dataclass
 from typing import Literal
 
 import torch
@@ -14,7 +15,15 @@ from motrix_env_core.manager.kernel_data import Map
 from motrix_env_core.manager.observations import ObservationTermCfg, ObsTerm
 from motrix_env_core.manager.rewards import RewardTerm, RewardTermCfg
 from motrix_env_core.manager.sim_reset import ResetTerm
-from motrix_env_core.math.quaternion import from_yaw, inverse, matrix6d, mul, rotate_inverse, rotation_distance
+from motrix_env_core.math.quaternion import (
+    from_yaw,
+    inverse,
+    matrix6d,
+    mul,
+    rotate_inverse,
+    rotate_vector,
+    rotation_distance,
+)
 from motrix_env_core.mdp.observations import add_uniform_noise
 from motrix_env_core.sim.write import (
     BodyAngularVelocityWrite,
@@ -27,6 +36,9 @@ OBJECT_CHANNELS = ("object_pos_w", "object_quat_w", "object_lin_vel_w", "object_
 CONTACT_CHANNEL = "contact_computed"
 CONTACT_NAMES = ("obj_static_cnt", "left_hand_cnt", "right_hand_cnt")
 HAND_LINKS = ("left_wrist_pitch_link", "left_wrist_yaw_link", "right_wrist_pitch_link", "right_wrist_yaw_link")
+WRIST_YAW_LINKS = ("left_wrist_yaw_link", "right_wrist_yaw_link")
+PALM_OFFSET_LOCAL = (0.075, 0.0, 0.0)
+HAND_CAPSULE_RADIUS = 0.05
 
 
 def reset_box(
@@ -207,13 +219,118 @@ def hand_grasp_reward(ctx: ManagerContext, hand: int, box_height: float, compone
     return torch.where(reference, hand_height_score * force_score, 0.0)
 
 
+@dataclass(frozen=True, slots=True)
+class HandHdmiParams:
+    hand: int
+    wrist_body_index: int
+    contact_mask: torch.Tensor
+    palm_offset: torch.Tensor
+    target_x: float
+    target_y: float
+    tol_y: float
+    z_low: float
+    z_high: float
+    sigma_pos: float
+    force_threshold: float
+    sigma_force: float
+    over_force_threshold: float
+    over_force_decay: float
+
+
+def _clean_hand_contact_mask(contact_data: torch.Tensor, hand: int, max_gap: int = 2) -> torch.Tensor:
+    """Fill short sub-millimeter contact dropouts and trim post-touchdown chatter."""
+    raw = (contact_data[:, hand + 1] > 0).clone()
+    num_frames = raw.shape[0]
+    if max_gap > 0 and num_frames > 2:
+        true_idx = torch.nonzero(raw, as_tuple=False).flatten()
+        if true_idx.numel() >= 2:
+            starts = true_idx[:-1]
+            ends = true_idx[1:]
+            gaps = ends - starts - 1
+            for i in torch.nonzero((gaps > 0) & (gaps <= max_gap), as_tuple=False).flatten().tolist():
+                raw[starts[i] + 1 : ends[i]] = True
+    obj_static = contact_data[:, 0] > 0
+    non_static_idx = torch.nonzero(~obj_static, as_tuple=False).flatten()
+    if non_static_idx.numel() > 0:
+        last_moving = int(non_static_idx[-1].item())
+        if last_moving + 1 < num_frames:
+            raw[last_moving + 1 :] = raw[last_moving + 1 :] & ~obj_static[last_moving + 1 :]
+    return raw
+
+
+def hand_hdmi_reward(ctx: ManagerContext, params: HandHdmiParams) -> torch.Tensor:
+    motion = ctx.commands["motion"]
+    reference = params.contact_mask[motion.steps[:, 0]]
+
+    wrist_pos = ctx.sim["tracked_body_pos"][:, params.wrist_body_index]
+    wrist_quat = ctx.sim["tracked_body_quat"][:, params.wrist_body_index]
+    palm_pos_w = wrist_pos + rotate_vector(wrist_quat, params.palm_offset)
+    palm_pos_box = rotate_inverse(ctx.sim["object_quat"], palm_pos_w - ctx.sim["object_pos"])
+
+    err_x = palm_pos_box[:, 0] - params.target_x
+    err_y = (palm_pos_box[:, 1] - params.target_y).abs().sub(params.tol_y).clamp_min(0.0)
+    err_z = palm_pos_box[:, 2] - palm_pos_box[:, 2].clamp(params.z_low, params.z_high)
+    dist = torch.sqrt(err_x * err_x + err_y * err_y + err_z * err_z)
+    pos_score = torch.exp(-dist / params.sigma_pos)
+
+    report = ctx.sim["hand_box_contact_points"].reshape(reference.shape[0], 2, -1)[:, params.hand]
+    points = report[:, 1:].reshape(reference.shape[0], -1, 6)
+    valid = torch.arange(points.shape[1], device=points.device) < report[:, :1]
+    normal_force = torch.where(valid, points[..., 0].clamp_min(0.0), 0.0)
+    total_force = normal_force.sum(dim=-1)
+
+    force_score = torch.exp((total_force - params.force_threshold) / params.sigma_force).clamp_max(1.0)
+    if params.over_force_decay > 0.0:
+        force_score = force_score * torch.exp(
+            -params.over_force_decay * (total_force - params.over_force_threshold).clamp_min(0.0)
+        )
+    return torch.where(reference, pos_score * force_score, 0.0)
+
+
 @configclass(kw_only=True)
 class HandContactRewardCfg(RewardTermCfg):
     hand: int
+    mode: Literal["auto", "hdmi"] = "auto"
     box_height: float | None = None
+    box_half_extents: tuple[float, float, float] | None = None
     component: Literal["product", "force", "height", "binary"] = "product"
+    sigma_pos: float = 0.08
+    force_threshold: float = 8.0
+    sigma_force: float = 8.0
+    over_force_threshold: float = 25.0
+    over_force_decay: float = 0.05
+    target_y: float = 0.015
+    tol_y: float = 0.025
+    z_low: float = 0.02
+    z_high: float = 0.09
+    max_contact_gap: int = 2
 
     def __call__(self, ctx: BuildContext) -> RewardTerm:
+        if self.mode == "hdmi":
+            if self.box_half_extents is None:
+                raise ValueError("HDMI hand contact reward requires box_half_extents.")
+            tracked_body_names = ctx.cfg.commands.motion.tracked_body_names
+            wrist_body_index = tracked_body_names.index(WRIST_YAW_LINKS[self.hand])
+            contact_data = ctx.commands["motion"].clip.extensions[CONTACT_CHANNEL].data
+            contact_mask = _clean_hand_contact_mask(contact_data, self.hand, max_gap=self.max_contact_gap)
+            sign_x = 1.0 if self.hand == 0 else -1.0
+            params = HandHdmiParams(
+                hand=self.hand,
+                wrist_body_index=wrist_body_index,
+                contact_mask=contact_mask,
+                palm_offset=torch.tensor([PALM_OFFSET_LOCAL], dtype=torch.float32, device=contact_data.device),
+                target_x=sign_x * (self.box_half_extents[0] + HAND_CAPSULE_RADIUS),
+                target_y=float(self.target_y),
+                tol_y=float(self.tol_y),
+                z_low=float(self.z_low),
+                z_high=float(self.z_high),
+                sigma_pos=float(self.sigma_pos),
+                force_threshold=float(self.force_threshold),
+                sigma_force=float(self.sigma_force),
+                over_force_threshold=float(self.over_force_threshold),
+                over_force_decay=float(self.over_force_decay),
+            )
+            return RewardTerm(hand_hdmi_reward, params)
         if self.box_height is not None:
             return RewardTerm(hand_grasp_reward, self.hand, self.box_height, self.component)
         return RewardTerm(hand_contact_reward, self.hand)
