@@ -23,6 +23,7 @@ from motrix_env_core.config.scene import (
     UrdfGeomCfg,
 )
 from motrix_env_core.manager.env import ManagerEnv
+from motrix_env_core.manager.rewards import RewardTerm
 from motrix_env_core.manager.terminations import ManagerTerminationsCfg
 from motrix_env_core.mdp.rewards import ActionRateRewardCfg
 from motrix_env_core.sim import (
@@ -67,6 +68,7 @@ from motrix_envs.locomotion.wbt.mdp.sbto005_dynamics import (
     TorsoPitchSpeedCfg,
     effective_gains,
 )
+from motrix_envs.locomotion.wbt.mdp.sbto005_task import TaskState
 from motrix_envs.locomotion.wbt.mdp.sbto005_teacher import (
     CONTACT_CHANNEL,
     CONTACT_NAMES,
@@ -81,6 +83,8 @@ from motrix_envs.locomotion.wbt.mdp.sbto005_teacher import (
     JointPositionRewardCfg,
     JointTorqueSquaredCfg,
     ReferenceBodyOrientationObsCfg,
+    TaskComponentCfg,
+    gated_grasp_reward,
 )
 from motrix_envs.locomotion.wbt.mdp.terminations import (
     BadBodyZTerminationCfg,
@@ -144,6 +148,20 @@ class TeacherRewardsCfg(RewardsCfg):
     right_hand_contact: HandContactRewardCfg = HandContactRewardCfg(weight=5.0, hand=1)
     joint_acceleration: JointAccelerationSquaredCfg = JointAccelerationSquaredCfg(weight=-2.5e-7)
     joint_torque: JointTorqueSquaredCfg = JointTorqueSquaredCfg(weight=-1e-5)
+
+
+TASK_COMPONENTS = ("task_reach", "task_lift", "task_carry", "task_place_hold", "task_humanoid")
+RELEASE = "task_release_bonus"
+
+
+@configclass
+class TeacherTaskRewardsCfg(TeacherRewardsCfg):
+    task_reach: TaskComponentCfg = TaskComponentCfg(weight=2.0)
+    task_lift: TaskComponentCfg = TaskComponentCfg(weight=3.0)
+    task_carry: TaskComponentCfg = TaskComponentCfg(weight=3.5)
+    task_place_hold: TaskComponentCfg = TaskComponentCfg(weight=7.5)
+    task_humanoid: TaskComponentCfg = TaskComponentCfg(weight=2.0)
+    task_release_bonus: TaskComponentCfg = TaskComponentCfg(weight=4.5)
 
 
 @configclass
@@ -255,6 +273,42 @@ class HandContactCurriculumCfg:
             raise ValueError("Expected a finite, nonnegative final_weight.")
 
 
+@configclass(frozen=True, kw_only=True)
+class RewardSchedule:
+    start: int
+    end: int
+    initial: float
+    final: float
+
+    def scale(self, iteration: int) -> float:
+        progress = min(max((iteration - self.start) / (self.end - self.start), 0.0), 1.0)
+        return (1.0 - progress) * self.initial + progress * self.final
+
+
+def _schedule(key: str) -> RewardSchedule | None:
+    name = f"MOTRIX_SBTO005_{key}_SCHEDULE"
+    if name not in os.environ:
+        return None
+    try:
+        a, b, c, d = os.environ[name].split(",")
+        schedule = RewardSchedule(start=int(a), end=int(b), initial=float(c), final=float(d))
+        if 0 <= schedule.start < schedule.end and all(
+            isfinite(x) and x >= 0 for x in (schedule.initial, schedule.final)
+        ):
+            return schedule
+    except ValueError:
+        pass
+    raise ValueError(f"{name} requires increasing nonnegative iterations and two finite nonnegative scales.")
+
+
+def _enabled(key: str) -> bool:
+    name = f"MOTRIX_SBTO005_{key}"
+    value = os.environ.get(name, "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1.")
+    return value == "1"
+
+
 @configclass(kw_only=True)
 class Sbto005TeacherCfg(G1WbtEnvCfg):
     max_episode_seconds: float = CLIP_FRAMES / CLIP_FPS
@@ -268,6 +322,10 @@ class Sbto005TeacherCfg(G1WbtEnvCfg):
     randomization: TeacherRandomizationCfg = TeacherRandomizationCfg()
     dynamics: TeacherDynamicsCfg = TeacherDynamicsCfg()
     hand_contact_curriculum: HandContactCurriculumCfg | None = None
+    body_track: RewardSchedule | None = None
+    box_track: RewardSchedule | None = None
+    task_reward: RewardSchedule | None = None
+    hand_state_gated: bool = False
     hand_contact_switch_iteration: int | None = None
     hand_contact_blend_iters: int = 0
     hand_contact_grasp_fraction: float = 1.0
@@ -381,7 +439,23 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
         rewards = TeacherRewardsCfg()
     else:
         raise ValueError(f"{HAND_CONTACT_REWARD_ENV_VAR} must be binary, grasp, split, hdmi or binary_to_grasp.")
+    task = _schedule("TASK_REWARD")
+    gated = _enabled("HAND_STATE_GATED")
+    if gated or (task and (task.initial or task.final)):
+        if contact_reward != "grasp":
+            raise ValueError("SBTO005 physical task rewards require grasp contact points.")
+        if gated and (HAND_CONTACT_CURRICULUM_ENV_VAR in os.environ or float(fixed_weight or 2) != 2):
+            raise ValueError("State-gated grasp requires fixed hand weight 2.0.")
+        rewards = TeacherTaskRewardsCfg()
+        if not gated:
+            rewards.task_release_bonus.weight = 0.0
+        if task is None:
+            task = RewardSchedule(start=0, end=1, initial=0.0, final=0.0)
     cfg = Sbto005TeacherCfg(
+        body_track=_schedule("BODY_TRACK"),
+        box_track=_schedule("BOX_TRACK"),
+        task_reward=task,
+        hand_state_gated=gated,
         motion_files=(str(_motion_path()),),
         rewards=rewards,
         hand_contact_switch_iteration=switch,
@@ -389,7 +463,16 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
         hand_contact_grasp_fraction=grasp_fraction,
         hand_contact_curriculum=_hand_contact_curriculum() if fixed_weight is None else None,
     )
-    if contact_reward == "hdmi" and fixed_weight is None:
+    if _enabled("RELAX_TERMINATION"):
+        cfg.terminations.bad_body_z.body_names = END_EFFECTORS[:2]
+        cfg.terminations.bad_ref_z.threshold = 0.45
+    duration_key = "MOTRIX_SBTO005_MAX_EPISODE_SECONDS"
+    if duration_key in os.environ:
+        duration = float(os.environ[duration_key])
+        if not isfinite(duration) or duration <= 0:
+            raise ValueError(f"{duration_key} must be positive and finite.")
+        cfg.max_episode_seconds = duration
+    if (contact_reward == "hdmi" or gated) and fixed_weight is None:
         cfg.rewards.left_hand_contact.weight = 2.0
         cfg.rewards.right_hand_contact.weight = 2.0
     if fixed_weight is not None:
@@ -489,7 +572,9 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
 
 @registry.env(TASK)
 class Sbto005TeacherEnv(ManagerEnv):
-    """Run physical DR and cut rollouts at the last scored reference frame."""
+    """Run physical DR with optional post-clip time for delayed placement."""
+
+    _scheduled_weights = ()
 
     def __init__(self, cfg: Sbto005TeacherCfg, num_envs=1, backend=None, seed=None, *, headless=False, record=None):
         super().__init__(cfg, num_envs, backend, seed, headless=headless, record=record)
@@ -501,6 +586,15 @@ class Sbto005TeacherEnv(ManagerEnv):
         self._hand_contact_weights: tuple[torch.Tensor, ...] = ()
         self._hand_contact_binary_weights: tuple[torch.Tensor, ...] = ()
         self._training_iteration = 0
+        self.task_state = None
+        if isinstance(cfg.rewards, TeacherTaskRewardsCfg):
+            goal = self.command_terms["motion"].clip.extensions["object_pos_w"].data[-1]
+            self.task_state = TaskState.create(goal, num_envs, cfg.commands.motion.tracked_body_names)
+            self._task_columns = tuple(self._reward_terms[name].args[0] for name in (*TASK_COMPONENTS, RELEASE))
+            if cfg.hand_state_gated:
+                for name in ("left_hand_contact", "right_hand_contact"):
+                    term = self._reward_terms[name]
+                    self._reward_terms[name] = RewardTerm(gated_grasp_reward, *term.args, self.task_state.has_placed)
         self._previous_joint_velocity = self._reward_terms["joint_acceleration"].args[0]
         self._pd_effort_squared = self._reward_terms["joint_torque"].args[0]
         joint_names = self.model.bodies["robot"].joint_names
@@ -574,6 +668,17 @@ class Sbto005TeacherEnv(ManagerEnv):
             self._hand_contact_binary_weights = tuple(
                 program.reward_weights[indices[f"{name}_binary"]] for name in names
             )
+        self._scheduled_weights = []
+        for schedule, group in (
+            (self.cfg.body_track, [name for name in indices if name.startswith("motion_")]),
+            (self.cfg.box_track, [name for name in indices if name.startswith("box_")]),
+            (self.cfg.task_reward, [name for name in TASK_COMPONENTS if name in indices]),
+        ):
+            if schedule is not None:
+                targets = [
+                    (program.reward_weights[indices[name]], getattr(self.cfg.rewards, name).weight) for name in group
+                ]
+                self._scheduled_weights.append((schedule, targets))
         self.set_training_iteration(self._training_iteration)
         return program
 
@@ -582,6 +687,10 @@ class Sbto005TeacherEnv(ManagerEnv):
         self._training_iteration = iteration
         if not self._hand_contact_weights:
             return
+        for schedule, targets in self._scheduled_weights:
+            scale = schedule.scale(iteration)
+            for target, weight in targets:
+                target.fill_(weight * scale)
         switch = self.cfg.hand_contact_switch_iteration
         if switch is not None:
             duration = self.cfg.hand_contact_blend_iters
@@ -630,6 +739,8 @@ class Sbto005TeacherEnv(ManagerEnv):
             self._state.terminated[env_ids] = False
         super()._reset_sim_rows(env_ids, episode_reset)
         episode_ids = env_ids[episode_reset]
+        if self.task_state is not None:
+            self.task_state.reset(episode_ids, self.sim_data["object_pos"])
         self._episode_start_frame[episode_ids] = self.command_terms["motion"].steps[episode_ids, 0]
         if self._domain_writes is not None:
             self._domain_writes.execute(env_ids)
@@ -677,12 +788,29 @@ class Sbto005TeacherEnv(ManagerEnv):
         self._pd_effort_squared.copy_(effort.square().sum(dim=-1))
         super().physics_step()
 
+    def _execute_evaluate_kernel(self) -> None:
+        # Manager has refreshed all post-physics reads. Update once, before either hand is scored.
+        if self.task_state is not None:
+            self._evaluate_task(self.task_state, self.sim_data, self._task_columns)
+        super()._execute_evaluate_kernel()
+
+    @staticmethod
+    @torch.compile(dynamic=False, fullgraph=True)
+    def _evaluate_task(task, sim, columns):
+        task.update(sim)
+        for column, value in zip(columns, task.rewards(sim).unbind(1), strict=True):
+            column.copy_(value)
+
     def _update_truncate(self) -> None:
         super()._update_truncate()
         state = self._state
         motion = self.command_terms["motion"]
         clip_ended = motion.clip_ended[:, 0]
-        self._clip_truncated.copy_(clip_ended & ~state.terminated)
+        # Extended windows keep the last command and allow late placement until timeout.
+        finished = clip_ended
+        if self.cfg.max_episode_seconds is not None and self.cfg.max_episode_seconds > CLIP_FRAMES / CLIP_FPS:
+            finished = clip_ended & state.truncated
+        self._clip_truncated.copy_(finished & ~state.terminated)
         self._time_truncated.copy_(state.truncated & ~state.terminated & ~clip_ended)
         state.truncated.copy_(self._clip_truncated | self._time_truncated)
         # The Manager advances after scoring. Attribute failures to the scored reference frame.

@@ -37,7 +37,7 @@ def test_invalid_probability(monkeypatch, prob):
         teacher.make_sbto005_teacher_cfg()
 
 
-@pytest.mark.parametrize("mode", [None, "binary", "grasp", "split"])
+@pytest.mark.parametrize("mode", [None, "binary", "grasp", "split", "hdmi"])
 def test_existing_modes(monkeypatch, mode):
     if mode:
         monkeypatch.setenv(teacher.HAND_CONTACT_REWARD_ENV_VAR, mode)
@@ -46,8 +46,8 @@ def test_existing_modes(monkeypatch, mode):
     assert not hasattr(cfg.rewards, "left_hand_contact_binary")
     assert hasattr(cfg.rewards, "left_hand_contact_height") == (mode == "split")
     assert cfg.rewards.left_hand_contact.component == ("force" if mode == "split" else "product")
-    assert cfg.rewards.right_hand_contact.weight == 5
-    query = "hand_box_contact_points" if mode in ("grasp", "split") else "hand_box_contact_forces"
+    assert cfg.rewards.right_hand_contact.weight == (2 if mode == "hdmi" else 5)
+    query = "hand_box_contact_points" if mode in ("grasp", "split", "hdmi") else "hand_box_contact_forces"
     assert query in cfg.queries.data
 
 
@@ -145,4 +145,62 @@ def test_invalid_mix(monkeypatch, name, value):
     monkeypatch.setenv(teacher.HAND_CONTACT_SWITCH_ITER_ENV_VAR, "70000")
     monkeypatch.setenv(name, value)
     with pytest.raises(ValueError, match=name):
+        teacher.make_sbto005_teacher_cfg()
+
+
+def test_physical_grasp_gate_replaces_reference():
+    from motrix_envs.locomotion.wbt.mdp.sbto005_teacher import gated_grasp_reward
+
+    report = torch.zeros(2, 2, 25)
+    report[:, :, 0] = 1
+    report[:, :, 1] = 15
+    ctx = SimpleNamespace(
+        sim={
+            "hand_box_contact_points": report,
+            "object_pos": torch.zeros(2, 3),
+            "object_quat": torch.tensor([[0.0, 0.0, 0.0, 1.0]]).repeat(2, 1),
+        }
+    )
+    for hand in [0, 1]:
+        values = gated_grasp_reward(ctx, hand, 0.28, "product", torch.tensor([False, True]))
+        assert values.tolist() == [1.0, 0.0]
+
+
+def test_schedule_reaches_endpoints_and_keeps_hand_pair_separate(monkeypatch):
+    monkeypatch.setenv(teacher.HAND_CONTACT_REWARD_ENV_VAR, "grasp")
+    monkeypatch.setenv("MOTRIX_SBTO005_HAND_STATE_GATED", "1")
+    monkeypatch.setenv("MOTRIX_SBTO005_BODY_TRACK_SCHEDULE", "10,20,1,0.3")
+    monkeypatch.setenv("MOTRIX_SBTO005_BOX_TRACK_SCHEDULE", "10,20,1,0")
+    monkeypatch.setenv("MOTRIX_SBTO005_TASK_REWARD_SCHEDULE", "10,20,0,0.7")
+    cfg = teacher.make_sbto005_teacher_cfg()
+    env = object.__new__(teacher.Sbto005TeacherEnv)
+    env._cfg = cfg
+    env._hand_contact_weights = ()
+    env.set_training_iteration(10)
+    names = list(cfg.rewards.to_dict())
+    terms = [SimpleNamespace(name=name, index=i) for i, name in enumerate(names)]
+    env._compiled_manager_program = SimpleNamespace(layout=SimpleNamespace(rewards=terms))
+    initial = torch.tensor([getattr(cfg.rewards, k).weight for k in names])
+    weights = initial.clone()
+    monkeypatch.setattr(teacher.ManagerEnv, "_build_task_program", lambda self: SimpleNamespace(reward_weights=weights))
+    env._build_task_program()
+    for step, body, box, task in [(0, 1, 1, 0), (15, 0.65, 0.5, 0.35), (25, 0.3, 0, 0.7), (10, 1, 1, 0)]:
+        env.set_training_iteration(step)
+        for i, k in enumerate(names):
+            factor = (
+                body
+                if k.startswith("motion_")
+                else box
+                if k.startswith("box_")
+                else task
+                if k in teacher.TASK_COMPONENTS
+                else 1
+            )
+            assert weights[i].item() == pytest.approx(initial[i].item() * factor)
+
+
+@pytest.mark.parametrize("value", ["0,0,1,2", "20,10,0,1", "a,10,1,1", "0,10,nan,0", "0,10,-1,0"])
+def test_bad_reward_schedule(monkeypatch, value):
+    monkeypatch.setenv("MOTRIX_SBTO005_BODY_TRACK_SCHEDULE", value)
+    with pytest.raises(ValueError, match="BODY_TRACK_SCHEDULE"):
         teacher.make_sbto005_teacher_cfg()

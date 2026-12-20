@@ -190,9 +190,30 @@ def hand_contact_reward(ctx: ManagerContext, hand: int) -> torch.Tensor:
     return (in_contact & reference).to(dtype=torch.float32)
 
 
+def task_component(ctx: ManagerContext, values: torch.Tensor) -> torch.Tensor:
+    return values
+
+
+@configclass(kw_only=True)
+class TaskComponentCfg(RewardTermCfg):
+    """A column of the shared post-physics task evaluation."""
+
+    def __call__(self, ctx: BuildContext) -> RewardTerm:
+        return RewardTerm(task_component, torch.zeros(ctx.num_envs))
+
+
 def hand_grasp_reward(ctx: ManagerContext, hand: int, box_height: float, component: str = "product") -> torch.Tensor:
-    motion = ctx.commands["motion"]
-    reference = motion.clip.extensions[CONTACT_CHANNEL].data[motion.steps[:, 0], hand + 1] > 0
+    return gated_grasp_reward(ctx, hand, box_height, component, None)
+
+
+def gated_grasp_reward(
+    ctx: ManagerContext, hand: int, box_height: float, component: str, has_placed: torch.Tensor | None
+) -> torch.Tensor:
+    if has_placed is None:
+        motion = ctx.commands["motion"]
+        reference = motion.clip.extensions[CONTACT_CHANNEL].data[motion.steps[:, 0], hand + 1] > 0
+    else:
+        reference = ~has_placed
     report = ctx.sim["hand_box_contact_points"].reshape(reference.shape[0], 2, -1)[:, hand]
     # MotrixSim reports one contact count followed by fixed slots of [normal, tangent1, tangent2, x, y, z].
     points = report[:, 1:].reshape(reference.shape[0], -1, 6)
