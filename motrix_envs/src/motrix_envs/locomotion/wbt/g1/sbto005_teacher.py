@@ -83,6 +83,7 @@ from motrix_envs.locomotion.wbt.mdp.sbto005_teacher import (
     JointPositionRewardCfg,
     JointTorqueSquaredCfg,
     ReferenceBodyOrientationObsCfg,
+    RestingBoxMotionCfg,
     TaskComponentCfg,
     gated_grasp_reward,
 )
@@ -350,6 +351,7 @@ class Sbto005TeacherCfg(G1WbtEnvCfg):
             term.noise.amplitude = 0.0
         policy.box_pose.noise = 0.0
         policy.box_pose_error.noise = 0.0
+        cfg.sim_reset.object_state.resting_faces = False
         cfg.sim_reset.object_state.initial_xy_noise = 0.0
         cfg.sim_reset.object_state.initial_y_range = None
         cfg.sim_reset.object_state.initial_yaw_noise = 0.0
@@ -451,7 +453,15 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
             rewards.task_release_bonus.weight = 0.0
         if task is None:
             task = RewardSchedule(start=0, end=1, initial=0.0, final=0.0)
+    resting_faces = _enabled("RESTING_FACES")
+    if resting_faces and (contact_reward != "grasp" or isinstance(rewards, TeacherTaskRewardsCfg)):
+        raise ValueError("Resting-face DR requires the reference-gated grasp reward.")
     cfg = Sbto005TeacherCfg(
+        commands=CommandsCfg(
+            motion=(RestingBoxMotionCfg if resting_faces else WbtMotionCommandCfg)(
+                extension_channels=(*OBJECT_CHANNELS, CONTACT_CHANNEL), hold_at_clip_end=True
+            )
+        ),
         body_track=_schedule("BODY_TRACK"),
         box_track=_schedule("BOX_TRACK"),
         task_reward=task,
@@ -507,6 +517,12 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
         cfg.rewards.bending_joint_speed.weight = -0.25
         cfg.rewards.torso_pitch_speed.weight = -0.25
     box_reset = cfg.sim_reset.object_state
+    box_reset.resting_faces = resting_faces
+    if resting_faces:
+        # Keep reset geometry within the leg clearance margin. Retain velocity and dynamics DR.
+        cfg.sim_reset.body_pos.noise_scale *= 0.25
+        cfg.sim_reset.body_rot.noise_scale *= 0.25
+        cfg.sim_reset.body_dof_pos.noise_scale *= 0.25
     if "MOTRIX_SBTO005_BOX_Y_DR" in os.environ:
         bounds = tuple(float(value) for value in os.environ["MOTRIX_SBTO005_BOX_Y_DR"].split(","))
         if len(bounds) != 2 or not all(isfinite(value) for value in bounds) or bounds[0] > bounds[1]:

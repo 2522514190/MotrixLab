@@ -3,7 +3,8 @@
 
 """Batched object observations, reset and rewards for the SBTO 005 teacher."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields
+from math import sqrt
 from typing import Literal
 
 import torch
@@ -17,6 +18,7 @@ from motrix_env_core.manager.rewards import RewardTerm, RewardTermCfg
 from motrix_env_core.manager.sim_reset import ResetTerm
 from motrix_env_core.math.quaternion import (
     from_yaw,
+    get_yaw,
     inverse,
     matrix6d,
     mul,
@@ -31,6 +33,7 @@ from motrix_env_core.sim.write import (
     BodyPositionWrite,
     BodyRotationWrite,
 )
+from motrix_envs.locomotion.wbt.mdp.command import WbtMotionCommand, WbtMotionCommandCfg
 
 OBJECT_CHANNELS = ("object_pos_w", "object_quat_w", "object_lin_vel_w", "object_ang_vel_w")
 CONTACT_CHANNEL = "contact_computed"
@@ -39,6 +42,146 @@ HAND_LINKS = ("left_wrist_pitch_link", "left_wrist_yaw_link", "right_wrist_pitch
 WRIST_YAW_LINKS = ("left_wrist_yaw_link", "right_wrist_yaw_link")
 PALM_OFFSET_LOCAL = (0.075, 0.0, 0.0)
 HAND_CAPSULE_RADIUS = 0.05
+
+
+# Row order is the box-local axis pointing up at reset: +Z, -Z, +X, -X, +Y, -Y.
+_HALF_EXTENTS = (0.1025, 0.0625, 0.14)
+
+
+@dataclass(frozen=True)
+class RestingBoxMotion(WbtMotionCommand):
+    face: torch.Tensor = field(default_factory=lambda: torch.empty(0, dtype=torch.long))
+    rest_rotation: torch.Tensor = field(default_factory=lambda: torch.empty((0, 4)))
+    height_offset: torch.Tensor = field(default_factory=lambda: torch.empty(0))
+
+
+@configclass(kw_only=True)
+class RestingBoxMotionCfg(WbtMotionCommandCfg):
+    def __call__(self, ctx: BuildContext) -> RestingBoxMotion:
+        motion = super().__call__(ctx)
+        rotation = torch.zeros(ctx.num_envs, 4)
+        rotation[:, 3] = 1.0
+        return RestingBoxMotion(
+            **{field.name: getattr(motion, field.name) for field in fields(motion) if field.init},
+            face=torch.zeros(ctx.num_envs, dtype=torch.long),
+            rest_rotation=rotation,
+            height_offset=torch.zeros(ctx.num_envs),
+        )
+
+
+def box_reference_position(motion: WbtMotionCommand, frames: torch.Tensor) -> torch.Tensor:
+    position = motion.clip.extensions["object_pos_w"].data[frames]
+    if isinstance(motion, RestingBoxMotion):
+        dz = motion.height_offset
+        position = position + torch.stack((torch.zeros_like(dz), torch.zeros_like(dz), dz), dim=-1)
+    return position
+
+
+def box_reference_orientation(motion: WbtMotionCommand, frames: torch.Tensor) -> torch.Tensor:
+    orientation = motion.clip.extensions["object_quat_w"].data[frames]
+    if isinstance(motion, RestingBoxMotion):
+        orientation = mul(orientation, motion.rest_rotation)
+    return orientation
+
+
+def clear_of_legs(
+    position: torch.Tensor, rotation: torch.Tensor, leg_points: torch.Tensor, padding: torch.Tensor
+) -> torch.Tensor:
+    local = rotate_inverse(rotation[..., None, :], leg_points - position[..., None, :])
+    excess = (local.abs() - position.new_tensor(_HALF_EXTENTS)).clamp_min(0.0)
+    return (excess.square().sum(-1) > padding.square()).all(-1)
+
+
+def reset_resting_box(
+    ctx: ManagerContext,
+    env_ids: torch.Tensor,
+    writes: Map[torch.Tensor],
+    xy: float,
+    yaw_limit: float,
+    y_range: tuple[float, float],
+    fixed_face: int,
+    leg_points: torch.Tensor,
+    padding: torch.Tensor,
+) -> None:
+    motion = ctx.commands["motion"]
+    frames = motion.steps[env_ids, 0]
+    extensions = motion.clip.extensions
+    reference_position = extensions["object_pos_w"].data[frames]
+    reference_rotation = extensions["object_quat_w"].data[frames]
+    frame_zero = frames == 0
+    count = env_ids.numel()
+    if fixed_face >= 0:
+        sampled_face = torch.full_like(frames, fixed_face)
+    else:
+        sampled_face = (ctx.rand.uniform((count,), device=env_ids.device) * 6).long()
+    face = torch.where(frame_zero, sampled_face, 0)
+    root_half = sqrt(0.5)
+    rest_rotation = reference_rotation.new_tensor(
+        (
+            (0, 0, 0, 1),
+            (1, 0, 0, 0),
+            (0, -root_half, 0, root_half),
+            (0, root_half, 0, root_half),
+            (root_half, 0, 0, root_half),
+            (-root_half, 0, 0, root_half),
+        )
+    )[face]
+    height = reference_position.new_tensor((0.14, 0.14, 0.1025, 0.1025, 0.0625, 0.0625))[face]
+    height = height + 0.001
+    draws = ctx.rand.uniform((count, 16, 3), device=env_ids.device)
+    low, high = y_range
+    x_offset = (2.0 * draws[..., 0] - 1.0) * xy
+    y_offset = low + (high - low) * draws[..., 1]
+    yaw_offset = (2.0 * draws[..., 2] - 1.0) * yaw_limit
+    # Add the far edge of the range as a deterministic fallback after the uniform candidates.
+    x_offset = torch.cat((x_offset, torch.zeros_like(x_offset[:, :1])), dim=1)
+    y_offset = torch.cat((y_offset, torch.full_like(y_offset[:, :1], low)), dim=1)
+    yaw_offset = torch.cat((yaw_offset, torch.zeros_like(yaw_offset[:, :1])), dim=1)
+    position = torch.stack(
+        (
+            reference_position[:, None, 0] + x_offset,
+            reference_position[:, None, 1] + y_offset,
+            height[:, None].expand_as(x_offset),
+        ),
+        dim=-1,
+    )
+    rotation = mul(from_yaw(get_yaw(reference_rotation)[:, None] + yaw_offset), rest_rotation[:, None, :])
+    clear = clear_of_legs(position, rotation, leg_points, padding)
+    # argmax chooses the first valid candidate. The final candidate is verified at build time.
+    best = clear.to(torch.int64).argmax(dim=1)
+    best = torch.where(clear.any(dim=1), best, position.shape[1] - 1)
+    chosen_position = position.gather(1, best[:, None, None].expand(-1, 1, 3)).squeeze(1)
+    chosen_rotation = rotation.gather(1, best[:, None, None].expand(-1, 1, 4)).squeeze(1)
+    motion.face[env_ids] = face
+    motion.rest_rotation[env_ids] = rest_rotation
+    dz = torch.where(frame_zero, height - reference_position[:, 2], 0.0)
+    motion.height_offset[env_ids] = dz
+    writes["position"][:, 0] = torch.where(frame_zero[:, None], chosen_position, reference_position)
+    writes["rotation"][:, 0] = torch.where(frame_zero[:, None], chosen_rotation, reference_rotation)
+    velocity = extensions["object_lin_vel_w"].data[frames]
+    writes["linear_velocity"][:, 0] = torch.where(frame_zero[:, None], 0.0, velocity)
+    writes["angular_velocity"].zero_()
+
+
+def initial_leg_capsule_samples(motion: WbtMotionCommand, names: tuple[str, ...]) -> tuple[torch.Tensor, torch.Tensor]:
+    # The shin capsule follows the G1 collision model. The shoe envelope covers its seven capsules.
+    samples = []
+    pads = []
+    weights = torch.linspace(0, 1, 11)[:, None]
+    for side in ("left", "right"):
+        for link, start, stop, radius in (
+            ("knee_link", (0.02, 0, 0), (0.02, 0, -0.25), 0.04),
+            ("ankle_roll_link", (-0.054, 0, -0.025), (0.132, 0, -0.025), 0.038),
+            ("hip_roll_link", (0.02, 0, 0), (0.02, 0, -0.20), 0.05),
+        ):
+            index = names.index(f"{side}_{link}")
+            endpoints = torch.tensor([start, stop])
+            local = torch.lerp(endpoints[0], endpoints[1], weights)
+            positions = motion.clip.tracked_bodies_pos_w[0, index]
+            quaternion = motion.clip.tracked_bodies_quat_w[0, index]
+            samples.append(positions + rotate_vector(quaternion, local))
+            pads.append(torch.full((len(local),), radius + 0.04))
+    return torch.cat(samples), torch.cat(pads)
 
 
 def reset_box(
@@ -78,19 +221,44 @@ class BoxResetCfg(ResetTermCfg):
     initial_xy_noise: float | torch.Tensor = 0.0
     initial_yaw_noise: float = 0.0
     initial_y_range: tuple[float, float] | None = None
+    resting_faces: bool = False
+    fixed_face: int = -1
 
     def __call__(self, ctx: BuildContext) -> ResetTerm:
+        bounds = self.initial_y_range
+        writes = {
+            "position": BodyPositionWrite((self.body,)),
+            "rotation": BodyRotationWrite((self.body,)),
+            "linear_velocity": BodyLinearVelocityWrite((self.body,)),
+            "angular_velocity": BodyAngularVelocityWrite((self.body,)),
+        }
+        if self.resting_faces:
+            if bounds is None:
+                raise ValueError("Resting-face DR requires explicit Y bounds.")
+            motion = ctx.commands["motion"]
+            points, padding = initial_leg_capsule_samples(motion, ctx.cfg.commands.motion.tracked_body_names)
+            position = motion.clip.extensions["object_pos_w"].data[0]
+            # The fallback uses the same yaw and x as the reference, with Y at its lower bound.
+            # Use a planar bound on any orientation of the box.
+            fallback = position[:2] + position.new_tensor((0.0, bounds[0]))
+            if ((points[:, :2] - fallback).norm(dim=-1) <= padding + 0.174).any():
+                raise ValueError("Resting-face DR needs a clear far-Y fallback pose.")
+            return ResetTerm(
+                reset_resting_box,
+                self.initial_xy_noise,
+                self.initial_yaw_noise,
+                bounds,
+                self.fixed_face,
+                points,
+                padding,
+                writes=writes,
+            )
         return ResetTerm(
             reset_box,
             self.initial_xy_noise,
             self.initial_yaw_noise,
-            self.initial_y_range if self.initial_y_range is not None else (),
-            writes={
-                "position": BodyPositionWrite((self.body,)),
-                "rotation": BodyRotationWrite((self.body,)),
-                "linear_velocity": BodyLinearVelocityWrite((self.body,)),
-                "angular_velocity": BodyAngularVelocityWrite((self.body,)),
-            },
+            bounds or (),
+            writes=writes,
         )
 
 
@@ -103,8 +271,8 @@ def box_pose_obs(ctx: ManagerContext, out: torch.Tensor, error: bool, noise: flo
     actual_pos = ctx.sim["object_pos"]
     if error:
         frames = motion.steps[:, 0]
-        desired_pos = motion.clip.extensions["object_pos_w"].data[frames]
-        desired_quat = motion.clip.extensions["object_quat_w"].data[frames]
+        desired_pos = box_reference_position(motion, frames)
+        desired_quat = box_reference_orientation(motion, frames)
         displacement = desired_pos - actual_pos
         rotation = mul(mul(torso_inverse, desired_quat), inverse(actual_quat_b))
     else:
@@ -152,13 +320,13 @@ class ReferenceBodyOrientationObsCfg(ObservationTermCfg):
 
 def box_position_reward(ctx: ManagerContext, sigma: float) -> torch.Tensor:
     motion = ctx.commands["motion"]
-    delta = motion.clip.extensions["object_pos_w"].data[motion.steps[:, 0]] - ctx.sim["object_pos"]
+    delta = box_reference_position(motion, motion.steps[:, 0]) - ctx.sim["object_pos"]
     return torch.exp(-torch.linalg.vector_norm(delta, dim=-1) / sigma)
 
 
 def box_orientation_reward(ctx: ManagerContext, sigma: float) -> torch.Tensor:
     motion = ctx.commands["motion"]
-    ref = motion.clip.extensions["object_quat_w"].data[motion.steps[:, 0]]
+    ref = box_reference_orientation(motion, motion.steps[:, 0])
     return torch.exp(-rotation_distance(ref, ctx.sim["object_quat"]) / sigma)
 
 
@@ -230,8 +398,12 @@ def gated_grasp_reward(
         return torch.where(reference, force_score, 0.0)
 
     offset_w = points[..., 3:6] - ctx.sim["object_pos"][:, None]
-    local_z = rotate_inverse(ctx.sim["object_quat"][:, None], offset_w)[..., 2]
-    height = local_z / box_height + 0.5
+    local_offset = rotate_inverse(ctx.sim["object_quat"][:, None], offset_w)
+    motion = ctx.commands["motion"] if has_placed is None else None
+    if isinstance(motion, RestingBoxMotion):
+        local_offset = rotate_vector(motion.rest_rotation[:, None, :], local_offset)
+        box_height = local_offset.new_tensor((0.28, 0.28, 0.205, 0.205, 0.125, 0.125))[motion.face, None]
+    height = local_offset[..., 2] / box_height + 0.5
     height_score = ((0.95 - height) / 0.15).clamp(0.0, 1.0)
     height_score = torch.where(height >= 0.35 - 1e-6, height_score, 0.0)
     hand_height_score = (height_score * normal_force).sum(dim=-1) / total_force.clamp_min(1e-6)
