@@ -82,6 +82,7 @@ from motrix_envs.locomotion.wbt.mdp.sbto005_teacher import (
     JointAccelerationSquaredCfg,
     JointPositionRewardCfg,
     JointTorqueSquaredCfg,
+    LostGraspTerminationCfg,
     PalmApproachCfg,
     ReferenceBodyOrientationObsCfg,
     RestingBoxMotionCfg,
@@ -219,6 +220,11 @@ class TeacherTerminationsCfg(ManagerTerminationsCfg):
 
 
 @configclass
+class TeacherGraspTerminationsCfg(TeacherTerminationsCfg):
+    lost_grasp: LostGraspTerminationCfg = LostGraspTerminationCfg()
+
+
+@configclass
 class TeacherResetCfg(ResetCfg):
     object_state: BoxResetCfg = BoxResetCfg(body=BOX_LINK)
 
@@ -345,6 +351,12 @@ class Sbto005TeacherCfg(G1WbtEnvCfg):
         cfg.commands.motion.sequential_clips = False
         cfg.commands.motion.hold_at_clip_end = True
         cfg.hand_contact_curriculum = None
+        if isinstance(cfg.terminations, TeacherGraspTerminationsCfg):
+            cfg.terminations = TeacherTerminationsCfg(
+                bad_ref_z=cfg.terminations.bad_ref_z,
+                bad_ref_ori=cfg.terminations.bad_ref_ori,
+                bad_body_z=cfg.terminations.bad_body_z,
+            )
         if cfg.hand_contact_switch_iteration is not None:
             # Evaluate the final grasp objective even without a trainer iteration.
             cfg.hand_contact_switch_iteration = 0
@@ -461,6 +473,9 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
         if task is None:
             task = RewardSchedule(start=0, end=1, initial=0.0, final=0.0)
     three_heights = _enabled("THREE_HEIGHTS")
+    terminate_lost_grasp = _enabled("TERMINATE_LOST_GRASP")
+    if terminate_lost_grasp and not three_heights:
+        raise ValueError("Lost-grasp termination requires three heights.")
     canonical = _enabled("CANONICAL_BOX_OBS")
     approach = float(os.environ.get("MOTRIX_SBTO005_PALM_APPROACH_WEIGHT", "0"))
     if not isfinite(approach) or approach < 0:
@@ -488,6 +503,7 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
         hand_state_gated=gated,
         motion_files=(str(_motion_path()),),
         rewards=rewards,
+        terminations=TeacherGraspTerminationsCfg() if terminate_lost_grasp else TeacherTerminationsCfg(),
         hand_contact_switch_iteration=switch,
         hand_contact_blend_iters=blend_iters,
         hand_contact_grasp_fraction=grasp_fraction,

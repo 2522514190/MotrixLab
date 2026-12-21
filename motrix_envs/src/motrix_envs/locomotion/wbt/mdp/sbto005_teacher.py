@@ -16,6 +16,7 @@ from motrix_env_core.manager.kernel_data import Map
 from motrix_env_core.manager.observations import ObservationTermCfg, ObsTerm
 from motrix_env_core.manager.rewards import RewardTerm, RewardTermCfg
 from motrix_env_core.manager.sim_reset import ResetTerm
+from motrix_env_core.manager.terminations import TerminationTerm, TerminationTermCfg
 from motrix_env_core.math.quaternion import (
     from_yaw,
     get_yaw,
@@ -53,6 +54,7 @@ class RestingBoxMotion(WbtMotionCommand):
     face: torch.Tensor = field(default_factory=lambda: torch.empty(0, dtype=torch.long))
     rest_rotation: torch.Tensor = field(default_factory=lambda: torch.empty((0, 4)))
     height_offset: torch.Tensor = field(default_factory=lambda: torch.empty(0))
+    lost_contact_steps: torch.Tensor = field(default_factory=lambda: torch.empty(0, dtype=torch.long))
 
 
 @configclass(kw_only=True)
@@ -66,6 +68,7 @@ class RestingBoxMotionCfg(WbtMotionCommandCfg):
             face=torch.zeros(ctx.num_envs, dtype=torch.long),
             rest_rotation=rotation,
             height_offset=torch.zeros(ctx.num_envs),
+            lost_contact_steps=torch.zeros(ctx.num_envs, dtype=torch.long),
         )
 
 
@@ -184,6 +187,7 @@ def reset_three_heights(ctx: ManagerContext, env_ids: torch.Tensor, writes: Map[
     motion.face[env_ids] = face
     motion.rest_rotation[env_ids] = rest
     motion.height_offset[env_ids] = torch.where(start, support - 0.14, 0.0)
+    motion.lost_contact_steps[env_ids] = 0
     writes["position"][:, 0] = position
     writes["position"][:, 0, 2] = torch.where(start, support + 0.001, position[:, 2])
     upright = from_yaw(get_yaw(rotation))
@@ -569,12 +573,11 @@ class HandContactRewardCfg(RewardTermCfg):
         return RewardTerm(hand_contact_reward, self.hand)
 
 
-def palm_approach_reward(
+def palm_grasp_distances(
     ctx: ManagerContext, wrists: tuple[int, int], offset: torch.Tensor, sides: torch.Tensor
 ) -> torch.Tensor:
-    """Guide palms to opposing walls before lift, without a contact-force gate."""
+    """Measure each palm's distance to its grasp region on the current box."""
     motion = ctx.commands["motion"]
-    frames = motion.steps[:, 0]
     palms = ctx.sim["tracked_body_pos"][:, wrists] + rotate_vector(ctx.sim["tracked_body_quat"][:, wrists], offset)
     local = rotate_inverse(ctx.sim["object_quat"][:, None], palms - ctx.sim["object_pos"][:, None])
     aligned = rotate_vector(motion.rest_rotation[:, None], local)
@@ -584,7 +587,15 @@ def palm_approach_reward(
     dx = aligned[..., 0] - sides * (half_width + HAND_CAPSULE_RADIUS)
     dy = ((aligned[..., 1] - 0.015).abs() - 0.025).clamp_min(0.0)
     dz = aligned[..., 2] - aligned[..., 2].clamp(half_height * 0.14, half_height * 0.64)
-    distance = (dx.square() + dy.square() + dz.square()).sqrt()
+    return (dx.square() + dy.square() + dz.square()).sqrt()
+
+
+def palm_approach_reward(
+    ctx: ManagerContext, wrists: tuple[int, int], offset: torch.Tensor, sides: torch.Tensor
+) -> torch.Tensor:
+    """Guide palms to opposing walls before lift, without a contact-force gate."""
+    frames = ctx.commands["motion"].steps[:, 0]
+    distance = palm_grasp_distances(ctx, wrists, offset, sides)
     score = (0.5 * torch.exp(-distance / 0.25) + 0.5 * torch.exp(-distance / 0.08)).mean(-1)
     # Ramp in through the bend and fade out during lift.
     enter = ((frames - 75) / 35.0).clamp(0.0, 1.0)
@@ -598,6 +609,54 @@ class PalmApproachCfg(RewardTermCfg):
         names = ctx.cfg.commands.motion.tracked_body_names
         wrists = tuple(names.index(name) for name in WRIST_YAW_LINKS)
         return RewardTerm(palm_approach_reward, wrists, torch.tensor(PALM_OFFSET_LOCAL), torch.tensor([1.0, -1.0]))
+
+
+def lost_grasp_termination(
+    ctx: ManagerContext,
+    wrists: tuple[int, int],
+    offset: torch.Tensor,
+    sides: torch.Tensor,
+    contact_mask: torch.Tensor,
+    max_distance: float,
+    min_force: float,
+    min_steps: int,
+) -> torch.Tensor:
+    motion = ctx.commands["motion"]
+    required = contact_mask[motion.steps[:, 0]]
+    distance = palm_grasp_distances(ctx, wrists, offset, sides)
+    report = ctx.sim["hand_box_contact_points"].reshape(required.shape[0], 2, -1)
+    force = report[..., 1::6].clamp_min(0.0)
+    valid = torch.arange(force.shape[-1], device=force.device) < report[..., :1]
+    total_force = torch.where(valid, force, 0.0).sum(dim=-1)
+    lost = (required & ((distance >= max_distance) | (total_force < min_force))).any(dim=-1)
+    streak = motion.lost_contact_steps
+    streak.copy_(torch.where(lost, streak + 1, 0))
+    ctx.metrics["lost_grasp_steps"][:, 0] = streak
+    return streak >= min_steps
+
+
+@configclass(kw_only=True)
+class LostGraspTerminationCfg(TerminationTermCfg):
+    max_distance: float = 0.20
+    min_force: float = 1.0
+    min_steps: int = 25
+
+    def __call__(self, ctx: BuildContext) -> TerminationTerm:
+        names = ctx.cfg.commands.motion.tracked_body_names
+        wrists = tuple(names.index(name) for name in WRIST_YAW_LINKS)
+        data = ctx.commands["motion"].clip.extensions[CONTACT_CHANNEL].data
+        contact_mask = torch.stack([_clean_hand_contact_mask(data, hand) for hand in (0, 1)], dim=-1)
+        return TerminationTerm(
+            lost_grasp_termination,
+            wrists,
+            torch.tensor(PALM_OFFSET_LOCAL),
+            torch.tensor([1.0, -1.0]),
+            contact_mask,
+            self.max_distance,
+            self.min_force,
+            self.min_steps,
+            metric_names=("lost_grasp_steps",),
+        )
 
 
 def joint_position_reward(ctx: ManagerContext, sigma: float) -> torch.Tensor:
