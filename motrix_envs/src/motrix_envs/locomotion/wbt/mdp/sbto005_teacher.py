@@ -163,6 +163,36 @@ def reset_resting_box(
     writes["angular_velocity"].zero_()
 
 
+def reset_three_heights(ctx: ManagerContext, env_ids: torch.Tensor, writes: Map[torch.Tensor], fixed_face: int) -> None:
+    """Sample one positive up axis without translating or yawing the box."""
+    motion = ctx.commands["motion"]
+    frames = motion.steps[env_ids, 0]
+    start = frames == 0
+    extensions = motion.clip.extensions
+    position = extensions["object_pos_w"].data[frames]
+    rotation = extensions["object_quat_w"].data[frames]
+    if fixed_face == -1:
+        draw = ctx.rand.uniform((env_ids.numel(),), device=env_ids.device)
+        sampled = 2 * (3 * draw).long().clamp_max(2)
+    else:
+        sampled = torch.full_like(frames, fixed_face)
+    face = torch.where(start, sampled, 0)
+    index = face // 2
+    half = sqrt(0.5)
+    rest = rotation.new_tensor(((0, 0, 0, 1), (0, -half, 0, half), (half, 0, 0, half)))[index]
+    support = position.new_tensor((0.14, 0.1025, 0.0625))[index]
+    motion.face[env_ids] = face
+    motion.rest_rotation[env_ids] = rest
+    motion.height_offset[env_ids] = torch.where(start, support - 0.14, 0.0)
+    writes["position"][:, 0] = position
+    writes["position"][:, 0, 2] = torch.where(start, support + 0.001, position[:, 2])
+    upright = from_yaw(get_yaw(rotation))
+    writes["rotation"][:, 0] = torch.where(start[:, None], mul(upright, rest), rotation)
+    velocity = extensions["object_lin_vel_w"].data[frames]
+    writes["linear_velocity"][:, 0] = torch.where(start[:, None], 0.0, velocity)
+    writes["angular_velocity"].zero_()
+
+
 def initial_leg_capsule_samples(motion: WbtMotionCommand, names: tuple[str, ...]) -> tuple[torch.Tensor, torch.Tensor]:
     # The shin capsule follows the G1 collision model. The shoe envelope covers its seven capsules.
     samples = []
@@ -222,6 +252,7 @@ class BoxResetCfg(ResetTermCfg):
     initial_yaw_noise: float = 0.0
     initial_y_range: tuple[float, float] | None = None
     resting_faces: bool = False
+    three_heights: bool = False
     fixed_face: int = -1
 
     def __call__(self, ctx: BuildContext) -> ResetTerm:
@@ -232,6 +263,12 @@ class BoxResetCfg(ResetTermCfg):
             "linear_velocity": BodyLinearVelocityWrite((self.body,)),
             "angular_velocity": BodyAngularVelocityWrite((self.body,)),
         }
+        if self.three_heights:
+            if self.fixed_face not in (-1, 0, 2, 4):
+                raise ValueError("Three heights supports positive Z, X and Y up.")
+            if self.initial_xy_noise or self.initial_yaw_noise or bounds not in (None, (0.0, 0.0)):
+                raise ValueError("Three heights requires fixed XY and yaw.")
+            return ResetTerm(reset_three_heights, self.fixed_face, writes=writes)
         if self.resting_faces:
             if bounds is None:
                 raise ValueError("Resting-face DR requires explicit Y bounds.")
@@ -262,7 +299,7 @@ class BoxResetCfg(ResetTermCfg):
         )
 
 
-def box_pose_obs(ctx: ManagerContext, out: torch.Tensor, error: bool, noise: float) -> None:
+def box_pose_obs(ctx: ManagerContext, out: torch.Tensor, error: bool, noise: float, canonical: bool = False) -> None:
     motion = ctx.commands["motion"]
     anchor = motion.reference_index
     torso_quat = ctx.sim["tracked_body_quat"][:, anchor]
@@ -278,6 +315,8 @@ def box_pose_obs(ctx: ManagerContext, out: torch.Tensor, error: bool, noise: flo
     else:
         displacement = actual_pos - ctx.sim["tracked_body_pos"][:, anchor]
         rotation = actual_quat_b
+        if canonical:
+            rotation = mul(actual_quat_b, inverse(motion.rest_rotation))
     out[:, :3] = rotate_inverse(torso_quat, displacement)
     out[:, 3:] = matrix6d(rotation)
     add_uniform_noise(ctx, out, noise)
@@ -285,11 +324,12 @@ def box_pose_obs(ctx: ManagerContext, out: torch.Tensor, error: bool, noise: flo
 
 @configclass(kw_only=True)
 class BoxPoseObsCfg(ObservationTermCfg):
+    canonical: bool = False
     error: bool = False
     noise: float = 0.0
 
     def __call__(self, ctx: BuildContext) -> ObsTerm:
-        return ObsTerm(9, box_pose_obs, self.error, self.noise)
+        return ObsTerm(9, box_pose_obs, self.error, self.noise, self.canonical)
 
 
 def box_velocity_error_obs(ctx: ManagerContext, out: torch.Tensor) -> None:
@@ -527,6 +567,37 @@ class HandContactRewardCfg(RewardTermCfg):
         if self.box_height is not None:
             return RewardTerm(hand_grasp_reward, self.hand, self.box_height, self.component)
         return RewardTerm(hand_contact_reward, self.hand)
+
+
+def palm_approach_reward(
+    ctx: ManagerContext, wrists: tuple[int, int], offset: torch.Tensor, sides: torch.Tensor
+) -> torch.Tensor:
+    """Guide palms to opposing walls before lift, without a contact-force gate."""
+    motion = ctx.commands["motion"]
+    frames = motion.steps[:, 0]
+    palms = ctx.sim["tracked_body_pos"][:, wrists] + rotate_vector(ctx.sim["tracked_body_quat"][:, wrists], offset)
+    local = rotate_inverse(ctx.sim["object_quat"][:, None], palms - ctx.sim["object_pos"][:, None])
+    aligned = rotate_vector(motion.rest_rotation[:, None], local)
+    index = motion.face // 2
+    half_width = local.new_tensor((0.1025, 0.14, 0.1025))[index, None]
+    half_height = local.new_tensor((0.14, 0.1025, 0.0625))[index, None]
+    dx = aligned[..., 0] - sides * (half_width + HAND_CAPSULE_RADIUS)
+    dy = ((aligned[..., 1] - 0.015).abs() - 0.025).clamp_min(0.0)
+    dz = aligned[..., 2] - aligned[..., 2].clamp(half_height * 0.14, half_height * 0.64)
+    distance = (dx.square() + dy.square() + dz.square()).sqrt()
+    score = (0.5 * torch.exp(-distance / 0.25) + 0.5 * torch.exp(-distance / 0.08)).mean(-1)
+    # Ramp in through the bend and fade out during lift.
+    enter = ((frames - 75) / 35.0).clamp(0.0, 1.0)
+    leave = ((170 - frames) / 25.0).clamp(0.0, 1.0)
+    return score * enter * leave
+
+
+@configclass(kw_only=True)
+class PalmApproachCfg(RewardTermCfg):
+    def __call__(self, ctx: BuildContext) -> RewardTerm:
+        names = ctx.cfg.commands.motion.tracked_body_names
+        wrists = tuple(names.index(name) for name in WRIST_YAW_LINKS)
+        return RewardTerm(palm_approach_reward, wrists, torch.tensor(PALM_OFFSET_LOCAL), torch.tensor([1.0, -1.0]))
 
 
 def joint_position_reward(ctx: ManagerContext, sigma: float) -> torch.Tensor:

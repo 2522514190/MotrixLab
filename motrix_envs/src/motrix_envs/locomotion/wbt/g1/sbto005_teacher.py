@@ -82,6 +82,7 @@ from motrix_envs.locomotion.wbt.mdp.sbto005_teacher import (
     JointAccelerationSquaredCfg,
     JointPositionRewardCfg,
     JointTorqueSquaredCfg,
+    PalmApproachCfg,
     ReferenceBodyOrientationObsCfg,
     RestingBoxMotionCfg,
     TaskComponentCfg,
@@ -153,6 +154,11 @@ class TeacherRewardsCfg(RewardsCfg):
 
 TASK_COMPONENTS = ("task_reach", "task_lift", "task_carry", "task_place_hold", "task_humanoid")
 RELEASE = "task_release_bonus"
+
+
+@configclass
+class ThreeHeightRewardsCfg(TeacherRewardsCfg):
+    palm_approach: PalmApproachCfg = PalmApproachCfg(weight=0.0)
 
 
 @configclass
@@ -352,6 +358,7 @@ class Sbto005TeacherCfg(G1WbtEnvCfg):
         policy.box_pose.noise = 0.0
         policy.box_pose_error.noise = 0.0
         cfg.sim_reset.object_state.resting_faces = False
+        cfg.sim_reset.object_state.three_heights = False
         cfg.sim_reset.object_state.initial_xy_noise = 0.0
         cfg.sim_reset.object_state.initial_y_range = None
         cfg.sim_reset.object_state.initial_yaw_noise = 0.0
@@ -453,12 +460,25 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
             rewards.task_release_bonus.weight = 0.0
         if task is None:
             task = RewardSchedule(start=0, end=1, initial=0.0, final=0.0)
+    three_heights = _enabled("THREE_HEIGHTS")
+    canonical = _enabled("CANONICAL_BOX_OBS")
+    approach = float(os.environ.get("MOTRIX_SBTO005_PALM_APPROACH_WEIGHT", "0"))
+    if not isfinite(approach) or approach < 0:
+        raise ValueError("Palm approach weight must be finite and nonnegative.")
     resting_faces = _enabled("RESTING_FACES")
+    if three_heights:
+        if resting_faces or contact_reward != "grasp" or isinstance(rewards, TeacherTaskRewardsCfg):
+            raise ValueError("Three heights requires standard reference-gated grasp.")
+        if approach:
+            rewards = ThreeHeightRewardsCfg()
+            rewards.palm_approach.weight = approach
+    elif canonical or approach:
+        raise ValueError("Canonical observation and palm approach require three heights.")
     if resting_faces and (contact_reward != "grasp" or isinstance(rewards, TeacherTaskRewardsCfg)):
         raise ValueError("Resting-face DR requires the reference-gated grasp reward.")
     cfg = Sbto005TeacherCfg(
         commands=CommandsCfg(
-            motion=(RestingBoxMotionCfg if resting_faces else WbtMotionCommandCfg)(
+            motion=(RestingBoxMotionCfg if resting_faces or three_heights else WbtMotionCommandCfg)(
                 extension_channels=(*OBJECT_CHANNELS, CONTACT_CHANNEL), hold_at_clip_end=True
             )
         ),
@@ -518,6 +538,13 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
         cfg.rewards.torso_pitch_speed.weight = -0.25
     box_reset = cfg.sim_reset.object_state
     box_reset.resting_faces = resting_faces
+    box_reset.three_heights = three_heights
+    if three_heights:
+        cfg.observations.policy.box_pose.canonical = canonical
+        cfg.observations.value.box_pose.canonical = canonical
+        cfg.sim_reset.body_pos.noise_scale = 0.0
+        cfg.sim_reset.body_rot.noise_scale = 0.0
+        cfg.sim_reset.body_dof_pos.noise_scale = 0.0
     if resting_faces:
         # Keep reset geometry within the leg clearance margin. Retain velocity and dynamics DR.
         cfg.sim_reset.body_pos.noise_scale *= 0.25
