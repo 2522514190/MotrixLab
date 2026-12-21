@@ -371,6 +371,44 @@ class JointPositionRewardCfg(RewardTermCfg):
         return RewardTerm(joint_position_reward, self.sigma)
 
 
+def pelvis_height_tracking(ctx: ManagerContext, pelvis_index: int, sigma: float) -> torch.Tensor:
+    motion = ctx.commands["motion"]
+    reference_height = motion.clip.tracked_bodies_pos_w[motion.steps[:, 0], pelvis_index, 2]
+    error = reference_height - ctx.sim["tracked_body_pos"][:, pelvis_index, 2]
+    return torch.exp(-(error / sigma).square())
+
+
+@configclass(kw_only=True)
+class PelvisHeightTrackingCfg(RewardTermCfg):
+    sigma: float = 0.07
+
+    def __call__(self, ctx: BuildContext) -> RewardTerm:
+        pelvis_index = ctx.cfg.commands.motion.tracked_body_names.index("pelvis")
+        return RewardTerm(pelvis_height_tracking, pelvis_index, self.sigma)
+
+
+def leg_flexion_tracking(ctx: ManagerContext, indices: tuple[int, ...], sigma: float) -> torch.Tensor:
+    motion = ctx.commands["motion"]
+    reference_joints = motion.clip.joint_pos[motion.steps[:, 0]][:, indices]
+    error = reference_joints - ctx.sim["robot_dof_pos"][:, indices]
+    return torch.exp(-(error / sigma).square().mean(dim=-1))
+
+
+@configclass(kw_only=True)
+class LegFlexionTrackingCfg(RewardTermCfg):
+    sigma: float = 0.25
+
+    def __call__(self, ctx: BuildContext) -> RewardTerm:
+        joint_names = ctx.model.bodies["robot"].joint_names
+        joints = (
+            "left_hip_pitch_joint",
+            "right_hip_pitch_joint",
+            "left_knee_joint",
+            "right_knee_joint",
+        )
+        return RewardTerm(leg_flexion_tracking, tuple(joint_names.index(name) for name in joints), self.sigma)
+
+
 def joint_acceleration_squared(ctx: ManagerContext, pre_step_velocity: torch.Tensor) -> torch.Tensor:
     delta = ctx.sim["robot_dof_vel"] - pre_step_velocity
     return delta.square().sum(dim=-1) / (ctx.dt * ctx.dt)

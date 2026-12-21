@@ -82,6 +82,8 @@ from motrix_envs.locomotion.wbt.mdp.sbto005_teacher import (
     JointAccelerationSquaredCfg,
     JointPositionRewardCfg,
     JointTorqueSquaredCfg,
+    LegFlexionTrackingCfg,
+    PelvisHeightTrackingCfg,
     ReferenceBodyOrientationObsCfg,
     TaskComponentCfg,
     gated_grasp_reward,
@@ -137,6 +139,8 @@ class TeacherRewardsCfg(RewardsCfg):
         weight=1.0, sigma=4.4721
     )
     motion_joint_pos: JointPositionRewardCfg = JointPositionRewardCfg(weight=2.0, sigma=0.4472)
+    pelvis_height_tracking: PelvisHeightTrackingCfg = PelvisHeightTrackingCfg(weight=0.0)
+    leg_flexion_tracking: LegFlexionTrackingCfg = LegFlexionTrackingCfg(weight=0.0)
     bending_joint_speed: BendingJointSpeedCfg = BendingJointSpeedCfg(weight=0.0)
     torso_pitch_speed: TorsoPitchSpeedCfg = TorsoPitchSpeedCfg(weight=0.0)
     action_rate_l2: ActionRateRewardCfg = ActionRateRewardCfg(weight=-0.1)
@@ -497,6 +501,14 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
             if not isfinite(weight) or weight > 0:
                 raise ValueError(f"{env_var} must be finite and nonpositive.")
             getattr(cfg.rewards, name).weight = weight
+    for name, env_var in (
+        ("pelvis_height_tracking", "MOTRIX_SBTO005_PELVIS_HEIGHT_WEIGHT"),
+        ("leg_flexion_tracking", "MOTRIX_SBTO005_LEG_FLEXION_WEIGHT"),
+    ):
+        weight = float(os.environ.get(env_var, "0"))
+        if not isfinite(weight) or weight < 0.0:
+            raise ValueError(f"{env_var} must be finite and nonnegative.")
+        getattr(cfg.rewards, name).weight = weight
     profile = os.environ.get("MOTRIX_SBTO005_DYNAMICS_EXPERIMENT", "off")
     if profile not in ("off", "dynamics", "speed", "combined"):
         raise ValueError("MOTRIX_SBTO005_DYNAMICS_EXPERIMENT must be off/dynamics/speed/combined")
