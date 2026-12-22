@@ -48,6 +48,7 @@ def reset_box(
     initial_xy_noise: float | torch.Tensor,
     initial_yaw_noise: float,
     initial_y_range: tuple[float, ...] = (),
+    hard_yaw_mix: bool = False,
 ) -> None:
     motion = ctx.commands["motion"]
     frames = motion.steps[env_ids, 0]
@@ -65,6 +66,16 @@ def reset_box(
     rotation = extensions["object_quat_w"].data[frames]
     if initial_yaw_noise:
         yaw = (2 * ctx.rand.uniform((env_ids.numel(),), device=env_ids.device) - 1) * initial_yaw_noise
+        if hard_yaw_mix:
+            # Half uniform, 20% per yaw extreme and 10% negative yaw with positive X.
+            # At 30 cm / 60 degrees the outer bands are X [10,30] cm and |yaw| [45,60].
+            bucket = ctx.rand.uniform((env_ids.numel(),), device=env_ids.device)
+            magnitude = initial_yaw_noise * 0.75 + yaw.abs() * 0.25
+            negative = (bucket < 0.7) | (bucket >= 0.9)
+            yaw = torch.where(bucket < 0.5, yaw, torch.where(negative, -magnitude, magnitude))
+            ref_x = extensions["object_pos_w"].data[frames, 0]
+            positive_x = (position[:, 0] - ref_x + 2 * initial_xy_noise) / 3
+            position[:, 0] = torch.where((bucket >= 0.9) & (frames == 0), ref_x + positive_x, position[:, 0])
         rotation = mul(from_yaw(yaw * (frames == 0)), rotation)
     writes["rotation"][:, 0] = rotation
     writes["linear_velocity"][:, 0] = extensions["object_lin_vel_w"].data[frames]
@@ -78,6 +89,7 @@ class BoxResetCfg(ResetTermCfg):
     initial_xy_noise: float | torch.Tensor = 0.0
     initial_yaw_noise: float = 0.0
     initial_y_range: tuple[float, float] | None = None
+    hard_yaw_mix: bool = False
 
     def __call__(self, ctx: BuildContext) -> ResetTerm:
         return ResetTerm(
@@ -85,6 +97,7 @@ class BoxResetCfg(ResetTermCfg):
             self.initial_xy_noise,
             self.initial_yaw_noise,
             self.initial_y_range if self.initial_y_range is not None else (),
+            self.hard_yaw_mix,
             writes={
                 "position": BodyPositionWrite((self.body,)),
                 "rotation": BodyRotationWrite((self.body,)),

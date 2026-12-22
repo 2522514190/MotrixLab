@@ -357,6 +357,7 @@ class Sbto005TeacherCfg(G1WbtEnvCfg):
         cfg.sim_reset.object_state.initial_xy_noise = 0.0
         cfg.sim_reset.object_state.initial_y_range = None
         cfg.sim_reset.object_state.initial_yaw_noise = 0.0
+        cfg.sim_reset.object_state.hard_yaw_mix = False
         cfg.randomization.enabled = False
         cfg.dynamics.enabled = False
         cfg.actions.joint_position.action_delay_steps = (0, 0)
@@ -526,6 +527,9 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
         box_reset.initial_y_range = bounds
     box_reset.initial_xy_noise = _box_reset_half_range(BOX_XY_DR_ENV_VAR, "meters")
     box_reset.initial_yaw_noise = radians(_box_reset_half_range(BOX_YAW_DR_ENV_VAR, "degrees"))
+    box_reset.hard_yaw_mix = _enabled("BOX_HARD_YAW_MIX")
+    if box_reset.hard_yaw_mix and not (box_reset.initial_xy_noise and box_reset.initial_yaw_noise):
+        raise ValueError("BOX_HARD_YAW_MIX requires positive XY and yaw perturbations.")
     if box_reset.initial_xy_noise or box_reset.initial_yaw_noise or box_reset.initial_y_range:
         # Mix full approaches into training while keeping reference initialization later in the clip.
         cfg.commands.motion.start_at_timestep_zero_prob = 0.5
