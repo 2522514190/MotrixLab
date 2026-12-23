@@ -468,6 +468,29 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
         hand_contact_grasp_fraction=grasp_fraction,
         hand_contact_curriculum=_hand_contact_curriculum() if fixed_weight is None else None,
     )
+    for suffix, terms in (
+        (
+            "BODY_POS",
+            (cfg.rewards.motion_global_ref_position_error_exp, cfg.rewards.motion_relative_body_position_error_exp),
+        ),
+        (
+            "BODY_ORI",
+            (
+                cfg.rewards.motion_global_ref_orientation_error_exp,
+                cfg.rewards.motion_relative_body_orientation_error_exp,
+            ),
+        ),
+        ("BODY_LIN_VEL", (cfg.rewards.motion_global_body_lin_vel,)),
+        ("BODY_ANG_VEL", (cfg.rewards.motion_global_body_ang_vel,)),
+        ("JOINT_POS", (cfg.rewards.motion_joint_pos,)),
+    ):
+        key = f"MOTRIX_SBTO005_{suffix}_SIGMA"
+        if key in os.environ:
+            sigma = float(os.environ[key])
+            if not isfinite(sigma) or sigma <= 0:
+                raise ValueError(f"{key} must be positive and finite.")
+            for term in terms:
+                term.sigma = sigma
     if _enabled("RELAX_TERMINATION"):
         cfg.terminations.bad_body_z.body_names = END_EFFECTORS[:2]
         cfg.terminations.bad_ref_z.threshold = 0.45

@@ -204,3 +204,34 @@ def test_bad_reward_schedule(monkeypatch, value):
     monkeypatch.setenv("MOTRIX_SBTO005_BODY_TRACK_SCHEDULE", value)
     with pytest.raises(ValueError, match="BODY_TRACK_SCHEDULE"):
         teacher.make_sbto005_teacher_cfg()
+
+
+def test_tracking_sigmas(monkeypatch):
+    base = teacher.make_sbto005_teacher_cfg().rewards
+    for key, value in zip(
+        ("BODY_POS", "BODY_ORI", "BODY_LIN_VEL", "BODY_ANG_VEL", "JOINT_POS"),
+        ("0.25", "0.35", "0.8", "2.5", "0.24"),
+        strict=True,
+    ):
+        monkeypatch.setenv(f"MOTRIX_SBTO005_{key}_SIGMA", value)
+    tuned = teacher.make_sbto005_teacher_cfg().rewards
+    for name, default, expected in (
+        ("motion_global_ref_position_error_exp", 0.4472, 0.25),
+        ("motion_relative_body_position_error_exp", 0.4472, 0.25),
+        ("motion_global_ref_orientation_error_exp", 0.5774, 0.35),
+        ("motion_relative_body_orientation_error_exp", 0.5774, 0.35),
+        ("motion_global_body_lin_vel", 1.4142, 0.8),
+        ("motion_global_body_ang_vel", 4.4721, 2.5),
+        ("motion_joint_pos", 0.4472, 0.24),
+        ("box_position", 0.4247, 0.4247),
+    ):
+        assert getattr(base, name).sigma == default
+        assert getattr(tuned, name).sigma == expected
+        assert getattr(tuned, name).weight == getattr(base, name).weight
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "inf", "nan"])
+def test_invalid_tracking_sigma(monkeypatch, value):
+    monkeypatch.setenv("MOTRIX_SBTO005_BODY_POS_SIGMA", value)
+    with pytest.raises(ValueError, match="BODY_POS_SIGMA"):
+        teacher.make_sbto005_teacher_cfg()
