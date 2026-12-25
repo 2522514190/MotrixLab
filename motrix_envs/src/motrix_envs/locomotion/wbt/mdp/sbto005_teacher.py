@@ -203,6 +203,16 @@ def hand_contact_reward(ctx: ManagerContext, hand: int) -> torch.Tensor:
     return (in_contact & reference).to(dtype=torch.float32)
 
 
+def hand_contact_match_reward(ctx: ManagerContext, hand: int) -> torch.Tensor:
+    """Match both grasp and release using the dedicated hand-box net force."""
+    motion = ctx.commands["motion"]
+    reference = motion.clip.extensions[CONTACT_CHANNEL].data[motion.steps[:, 0], hand + 1] > 0
+    force = ctx.sim["hand_box_contact_forces"].reshape(-1, 2, 3)[:, hand]
+    magnitude = torch.linalg.vector_norm(force, dim=-1)
+    matched = (magnitude > 1.0) == reference
+    return matched.float() * torch.exp(-0.1 * (magnitude - 10.0).clamp_min(0.0))
+
+
 def task_component(ctx: ManagerContext, values: torch.Tensor) -> torch.Tensor:
     return values
 
@@ -324,7 +334,7 @@ def hand_hdmi_reward(ctx: ManagerContext, params: HandHdmiParams) -> torch.Tenso
 @configclass(kw_only=True)
 class HandContactRewardCfg(RewardTermCfg):
     hand: int
-    mode: Literal["auto", "hdmi"] = "auto"
+    mode: Literal["auto", "hdmi", "match"] = "auto"
     box_height: float | None = None
     box_half_extents: tuple[float, float, float] | None = None
     component: Literal["product", "force", "height", "binary"] = "product"
@@ -340,6 +350,8 @@ class HandContactRewardCfg(RewardTermCfg):
     max_contact_gap: int = 2
 
     def __call__(self, ctx: BuildContext) -> RewardTerm:
+        if self.mode == "match":
+            return RewardTerm(hand_contact_match_reward, self.hand)
         if self.mode == "hdmi":
             if self.box_half_extents is None:
                 raise ValueError("HDMI hand contact reward requires box_half_extents.")

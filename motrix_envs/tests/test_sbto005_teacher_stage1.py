@@ -245,3 +245,29 @@ def test_realcam_model_is_task_local(monkeypatch):
     assert not cfg.pd_residual
     monkeypatch.delenv("MOTRIX_SBTO005_REALCAM_GAINS")
     assert teacher.make_sbto005_teacher_cfg().scene.objs.robot.model.file == original
+
+
+@pytest.mark.parametrize("hand", [0, 1])
+@pytest.mark.parametrize("override", [None, "0.625", "1.25"])
+def test_hand_contact_match(monkeypatch, hand, override):
+    monkeypatch.setenv(teacher.HAND_CONTACT_REWARD_ENV_VAR, "match")
+    if override is not None:
+        monkeypatch.setenv(teacher.HAND_CONTACT_WEIGHT_ENV_VAR, override)
+    cfg = teacher.make_sbto005_teacher_cfg()
+    assert "hand_box_contact_forces" in cfg.queries.data
+    assert "hand_box_contact_points" not in cfg.queries.data
+    reward = (cfg.rewards.left_hand_contact, cfg.rewards.right_hand_contact)[hand]
+    assert reward.weight == float(override or 0.625)
+    labels = torch.zeros(2, 3)
+    labels[1, hand + 1] = 1
+    force = torch.zeros(7, 2, 3)
+    force[:, hand, 0] = torch.tensor([0.0, 5.0, 0.0, 1.0, 5.0, 6.0, -20.0])
+    force[5, hand, 1] = 8.0
+    motion = SimpleNamespace(
+        clip=SimpleNamespace(extensions={CONTACT_CHANNEL: SimpleNamespace(data=labels)}),
+        steps=torch.tensor([0, 0, 1, 1, 1, 1, 1])[:, None],
+    )
+    ctx = SimpleNamespace(commands={"motion": motion}, sim={"hand_box_contact_forces": force.flatten(1)})
+    term = reward(ctx)
+    expected = torch.tensor([1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.36787944])
+    torch.testing.assert_close(term.dispatch(ctx, *term.args), expected)

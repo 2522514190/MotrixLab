@@ -471,10 +471,10 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
         rewards = TeacherBinaryToGraspRewardsCfg()
     elif contact_reward == "split":
         rewards = TeacherSplitRewardsCfg()
-    elif contact_reward in ("binary", "grasp", "hdmi"):
+    elif contact_reward in ("binary", "grasp", "hdmi", "match"):
         rewards = TeacherRewardsCfg()
     else:
-        raise ValueError(f"{HAND_CONTACT_REWARD_ENV_VAR} must be binary, grasp, split, hdmi or binary_to_grasp.")
+        raise ValueError(f"{HAND_CONTACT_REWARD_ENV_VAR} must be binary, match, grasp, split, hdmi or binary_to_grasp.")
     task = _schedule("TASK_REWARD")
     gated = _enabled("HAND_STATE_GATED")
     if gated or (task and (task.initial or task.final)):
@@ -600,7 +600,12 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
     cfg.scene.objs = TeacherSceneObjsCfg(robot=cfg.scene.objs.robot)
     cfg.scene.sensors = TeacherSceneSensorsCfg()
     contact_query = "hand_box_contact_forces"
-    if contact_reward != "binary":
+    if contact_reward == "match":
+        for reward in (cfg.rewards.left_hand_contact, cfg.rewards.right_hand_contact):
+            reward.mode = "match"
+            if fixed_weight is None:
+                reward.weight = 0.625
+    elif contact_reward != "binary":
         contact_query = "hand_box_contact_points"
         for sensor, reward in (
             (cfg.scene.sensors.left_hand_box, cfg.rewards.left_hand_contact),
