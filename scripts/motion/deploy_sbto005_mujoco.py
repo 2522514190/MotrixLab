@@ -74,6 +74,7 @@ def compile_scene(cfg, env, motion: Path, configure_spec: Callable[[mj.MjSpec], 
         "control_steps": control_steps,
         "joints": joint_names,
         "joint_config": joint_config,
+        "pd_residual": cfg.pd_residual,
         "box_body": BOX_LINK,
         "box_geom": BOX_GEOM,
         "hand_geoms": HAND_GEOMS,
@@ -300,6 +301,7 @@ class TeacherPlayback:
         data.qpos[self.box_qpos + 3 : self.box_qpos + 7] = box_quat
         data.qvel[self.box_qvel : self.box_qvel + 3] = motion["ext_object_lin_vel_w"][0]
         self.action_history = []
+        self._pd_frame = 0
         self._hold_target = data.qpos[self.joint_qpos].copy()
         self.applied_target = self._hold_target.copy() if self.delay_steps else self.target(self.previous_action)
         data.ctrl[self.actuator_ids] = self.applied_target
@@ -342,7 +344,10 @@ class TeacherPlayback:
 
     def target(self, action: np.ndarray) -> np.ndarray:
         cfg = self.joint_config
-        return np.clip(cfg["default"] + action * cfg["scale"], *cfg["target_limits"])
+        offset = cfg["default"]
+        if self.config.get("pd_residual", False):
+            offset = self.motion["ext_pd_target"][self._pd_frame]
+        return np.clip(offset + action * cfg["scale"], *cfg["target_limits"])
 
     def step(self, action: np.ndarray) -> None:
         self.previous_action[:] = np.clip(action, *self.joint_config["action_limits"])
@@ -351,6 +356,7 @@ class TeacherPlayback:
             self.applied_target = self._hold_target.copy()
         else:
             self.applied_target = self.target(self.action_history[-self.delay_steps - 1])
+            self._pd_frame = min(self._pd_frame + 1, len(self.motion["joint_pos"]) - 1)
         if len(self.action_history) > self.delay_steps + 1:
             self.action_history.pop(0)
         self.data.ctrl[self.actuator_ids] = self.applied_target

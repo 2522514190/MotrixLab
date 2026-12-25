@@ -63,6 +63,9 @@ class JointPositionActionTerm(ActionTerm):
         self, space: gym.spaces.Box, state: JointPositionActionState, safety_clip_fraction: float | None = None
     ) -> None:
         super().__init__(space, state)
+        # A moving reference may replace the nominal pose for action decoding only.
+        # Observations and reset still use state.default_angles.
+        self.target_offset: torch.Tensor | None = None
         self._target_limits = None
         if safety_clip_fraction is not None:
             midpoint = (state.joint_lower + state.joint_upper) * 0.5
@@ -88,7 +91,8 @@ class JointPositionActionTerm(ActionTerm):
             width = queue.shape[1]
             delay_indices = (ptr - state.delay_steps) % width
             target_raw = torch.take_along_dim(queue, delay_indices[:, None, None], dim=1)[:, 0, :]
-        target = target_raw * state.action_scales + state.default_angles
+        offset = state.default_angles if self.target_offset is None else self.target_offset
+        target = target_raw * state.action_scales + offset
         if self._target_limits is not None:
             target = target.clamp(*self._target_limits)
         return target

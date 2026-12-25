@@ -5,13 +5,17 @@
 
 import os
 from copy import deepcopy
+from functools import lru_cache
 from math import isfinite, radians
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from xml.etree import ElementTree
 
 import numpy as np
 import torch
 
 from motrix_env_core import registry
+from motrix_env_core.array.env import ArrayEnvState
 from motrix_env_core.config import configclass
 from motrix_env_core.config.scene import (
     BodyCfg,
@@ -315,6 +319,7 @@ def _enabled(key: str) -> bool:
 
 @configclass(kw_only=True)
 class Sbto005TeacherCfg(G1WbtEnvCfg):
+    pd_residual: bool = False
     max_episode_seconds: float = CLIP_FRAMES / CLIP_FPS
     commands: CommandsCfg = CommandsCfg(
         motion=WbtMotionCommandCfg(extension_channels=(*OBJECT_CHANNELS, CONTACT_CHANNEL), hold_at_clip_end=True)
@@ -362,6 +367,32 @@ class Sbto005TeacherCfg(G1WbtEnvCfg):
         cfg.dynamics.enabled = False
         cfg.actions.joint_position.action_delay_steps = (0, 0)
         return cfg
+
+
+@lru_cache(maxsize=1)
+def _realcam_model(source: Path) -> TemporaryDirectory:
+    """Keep the shared G1 asset unchanged. Use the RealCam Stage 2 training gains."""
+    folder = TemporaryDirectory(prefix="sbto005-realcam-")
+    dest = Path(folder.name)
+    (dest / "meshes").symlink_to(source.parent / "meshes", target_is_directory=True)
+    tree = ElementTree.parse(source)
+    actuators = tree.findall("./actuator/position")
+    if len(actuators) != 29:
+        raise ValueError("RealCam requires the 29 position actuators of G1.")
+    for actuator in actuators:
+        joint = actuator.attrib["joint"]
+        if "knee" in joint:
+            kp, kd = 100, 4
+        elif "ankle" in joint:
+            kp, kd = 30, 4
+        elif "wrist" in joint:
+            kp, kd = 20, 3
+        else:
+            kp, kd = 75, 3
+        actuator.set("kp", str(kp))
+        actuator.set("kv", str(kd))
+    tree.write(dest / source.name, encoding="utf-8")
+    return folder
 
 
 def _motion_path() -> Path:
@@ -457,6 +488,7 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
         if task is None:
             task = RewardSchedule(start=0, end=1, initial=0.0, final=0.0)
     cfg = Sbto005TeacherCfg(
+        pd_residual=_enabled("PD_RESIDUAL"),
         body_track=_schedule("BODY_TRACK"),
         box_track=_schedule("BOX_TRACK"),
         task_reward=task,
@@ -586,6 +618,21 @@ def make_sbto005_teacher_cfg() -> Sbto005TeacherCfg:
                 reward.box_height = 2 * BOX_HALF_EXTENTS[2]
                 if contact_reward == "split":
                     reward.component = "force"
+    if _enabled("REALCAM_GAINS"):
+        model = cfg.scene.objs.robot.model
+        source = Path(model.file).resolve()
+        model.file = Path(_realcam_model(source).name) / source.name
+    if cfg.pd_residual:
+        motion = cfg.commands.motion
+        if cfg.actions.joint_position.action_delay_steps != (0, 0):
+            raise ValueError("SBTO PD residual requires zero action delay.")
+        with np.load(motion.motion_files[0], allow_pickle=False) as ref:
+            pd = ref["ext_pd_target"]
+            if pd.shape != (CLIP_FRAMES, 29) or not np.isfinite(pd).all():
+                raise ValueError("Expected finite SBTO PD targets with shape (495, 29).")
+            if tuple(ref["joint_names"]) != tuple(motion.joint_names):
+                raise ValueError("PD target columns must match motion joint order.")
+        motion.extension_channels = (*motion.extension_channels, "pd_target")
     cfg.scene.objs.floor.priority = 2
     cfg.actions.joint_position.safety_clip_fraction = 0.95
     cfg.queries.data.update(
@@ -638,6 +685,11 @@ class Sbto005TeacherEnv(ManagerEnv):
         self._pd_effort_squared = self._reward_terms["joint_torque"].args[0]
         joint_names = self.model.bodies["robot"].joint_names
         self._actuator_joint_indices = [joint_names.index(spec.target_name) for spec in self.model.actuators]
+        self._pd_reference = None
+        if cfg.pd_residual:
+            motion = self.command_terms["motion"]
+            columns = [cfg.commands.motion.joint_names.index(a.target_name) for a in self.model.actuators]
+            self._pd_reference = motion.clip.extensions["pd_target"].data[:, columns].contiguous()
         self._force_limits = torch.tensor([spec.force_range for spec in self.model.actuators], dtype=torch.float32).T
         count = len(self.model.actuators)
         self._effective_kp = self.model.others["actuator_kp"].expand(num_envs, count).clone()
@@ -807,6 +859,13 @@ class Sbto005TeacherEnv(ManagerEnv):
             :, self._actuator_joint_indices
         ]
         self._delay_warmup[episode_ids] = self.action_terms["joint_position"].state.delay_steps[episode_ids]
+
+    def apply_action(self, actions: torch.Tensor, state: ArrayEnvState) -> ArrayEnvState:
+        if self._pd_reference is not None:
+            # Same per-lane frame as the observation, including adaptive resets and final-frame holds.
+            frames = self.command_terms["motion"].steps[:, 0]
+            self.action_terms["joint_position"].target_offset = self._pd_reference[frames]
+        return super().apply_action(actions, state)
 
     def physics_step(self) -> None:
         self._previous_joint_velocity.copy_(self.sim_data["robot_dof_vel"])

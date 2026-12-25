@@ -134,3 +134,17 @@ def test_action_state_views_read_each_lanes_own_slot() -> None:
         torch.testing.assert_close(state.current(), queue[:, ptr, :])
         previous = queue[:, (ptr - 1) % width, :]
         torch.testing.assert_close(state.previous(), previous)
+
+
+def test_moving_reference_preserves_raw_history_and_observation_origin():
+    base = _make_term(2, delayed=False)
+    base.state.joint_lower.fill_(-2.0)
+    base.state.joint_upper.fill_(2.0)
+    term = JointPositionActionTerm(base.action_space, base.state, safety_clip_fraction=0.95)
+    default = term.state.default_angles.clone()
+    action = torch.ones(3, 3)
+    term.target_offset = torch.tensor([[100.0], [-100.0], [0.0]]).expand_as(action)
+    expected = term.target_offset + action * term.state.action_scales
+    torch.testing.assert_close(term.process(action), expected.clamp(-1.9, 1.9))
+    torch.testing.assert_close(term.state.current(), action)
+    torch.testing.assert_close(term.state.default_angles, default)

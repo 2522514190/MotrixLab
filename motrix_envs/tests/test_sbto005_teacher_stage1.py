@@ -235,3 +235,13 @@ def test_invalid_tracking_sigma(monkeypatch, value):
     monkeypatch.setenv("MOTRIX_SBTO005_BODY_POS_SIGMA", value)
     with pytest.raises(ValueError, match="BODY_POS_SIGMA"):
         teacher.make_sbto005_teacher_cfg()
+
+
+def test_realcam_model_is_task_local(monkeypatch):
+    original = teacher.make_sbto005_teacher_cfg().scene.objs.robot.model.file
+    monkeypatch.setenv("MOTRIX_SBTO005_REALCAM_GAINS", "1")
+    cfg = teacher.make_sbto005_teacher_cfg()
+    assert cfg.scene.objs.robot.model.file != original
+    assert not cfg.pd_residual
+    monkeypatch.delenv("MOTRIX_SBTO005_REALCAM_GAINS")
+    assert teacher.make_sbto005_teacher_cfg().scene.objs.robot.model.file == original
